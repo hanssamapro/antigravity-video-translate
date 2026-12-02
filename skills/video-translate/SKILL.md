@@ -15,7 +15,8 @@ All script paths below are relative to this skill's directory (`<SKILL_DIR>`). R
 
 ## Modes Supported
 
-1. **VietSub only (`render_sub.py`)** — Clean ASS subtitles burned into video.
+1. **Local Web UI (`ui.py`)** — Interactive browser dashboard (`http://127.0.0.1:8765`) to upload video, drag-select the hardsub mask box visually, run transcribe/translate, edit SRT lines, and export VietSub or Dubbed MP4.
+2. **VietSub only (`render_sub.py`)** — Clean ASS subtitles burned into video.
 2. **VietSub + Mask original hardsub (`preview_mask.py` + `render_sub.py`)** — Blur or cover existing burned-in Chinese/source captions before burning Vietnamese subtitles.
 3. **Vietnamese Dubbing / Voiceover (`dub.py`)** — Synthesize Vietnamese speech per SRT line (`edge-tts`), time-fit each line to its slot, preserve original audio via auto-ducking or `demucs` vocal separation (`--separate-vocals`), and optionally burn VietSub (`--with-sub`).
 4. **Zero-token batch translation (`translate_srt.py`)** — Optional automatic SRT translation via `deep-translator` or local Ollama/OpenAI-compatible endpoint when the user prefers 0-LLM-token translation over agent-crafted translation.
@@ -28,6 +29,8 @@ All script paths below are relative to this skill's directory (`<SKILL_DIR>`). R
 python "<SKILL_DIR>\scripts\doctor.py"          # core: faster-whisper, edge-tts, imageio-ffmpeg, pillow, deep-translator
 python "<SKILL_DIR>\scripts\doctor.py" --full   # adds yt-dlp and demucs (for clean vocal/BGM separation)
 ```
+
+*(Optional UI mode: run `python "<SKILL_DIR>\scripts\ui.py" --workdir .` to open the browser dashboard.)*
 
 ## Step 2: Confirm Brief (1 concise question if unspecified)
 

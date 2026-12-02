@@ -27,6 +27,11 @@ git clone https://github.com/hanssamapro/antigravity-video-translate.git "$env:U
 python "$env:USERPROFILE\.gemini\config\plugins\video-translate\skills\video-translate\scripts\doctor.py"
 ```
 
+### Mở giao diện Web UI cục bộ (kéo chuột khoanh vùng che chữ & sửa SRT trực tiếp)
+```powershell
+python "$env:USERPROFILE\.gemini\config\plugins\video-translate\skills\video-translate\scripts\ui.py" --workdir .
+```
+
 Nếu máy ở nhà có **card NVIDIA (GPU)** muốn chạy `faster-whisper` siêu nhanh và tách nhạc nền bằng `demucs`:
 ```powershell
 python "$env:USERPROFILE\.gemini\config\plugins\video-translate\skills\video-translate\scripts\doctor.py" --full
