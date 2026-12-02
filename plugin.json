@@ -1,0 +1,11 @@
+{
+  "name": "video-translate",
+  "displayName": "Video Translate & Dubbing (VietSub + TTS)",
+  "version": "1.0.0",
+  "description": "Low-token local pipeline to transcribe videos (faster-whisper), translate subtitles (Chinese/English/etc. to Vietnamese), mask/blur hardcoded source subtitles, burn styled VietSub, and generate synchronized Vietnamese AI dubbing (edge-tts + ffmpeg).",
+  "suggestedPrompts": [
+    "Dịch video input.mp4 sang tiếng Việt dạng VietSub và làm mờ phụ đề tiếng Trung gốc",
+    "Tách thoại video này ra file SRT, dịch sang văn phong tu tiên rồi lồng tiếng Việt giữ lại nhạc nền",
+    "Tải video từ link này và xuất cả bản VietSub lẫn bản thuyết minh tiếng Việt"
+  ]
+}

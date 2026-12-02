@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Generate synchronized Vietnamese AI dubbing (edge-tts) and mix with background audio."""
+import argparse
+import array
+import asyncio
+import math
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+from common import SrtEntry, build_ass, ffmpeg_exe, parse_srt, probe_video
+from render_sub import build_video_filter
+
+SAMPLE_RATE = 44100
+
+
+def atempo_chain(speed: float) -> str:
+    """Build valid FFmpeg atempo filter chain (each stage 0.5..2.0)."""
+    stages = []
+    s = speed
+    while s > 2.0:
+        stages.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5:
+        stages.append("atempo=0.5")
+        s /= 0.5
+    stages.append(f"atempo={s:.4f}")
+    return ",".join(stages)
+
+
+async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: str) -> list[Path]:
+    import edge_tts
+
+    paths: list[Path] = []
+    for i, e in enumerate(entries):
+        mp3_path = tmp_dir / f"cue_{i:04d}.mp3"
+        text = e.text.replace("\n", " ").strip()
+        comm = edge_tts.Communicate(text, voice=voice, rate=rate)
+        await comm.save(str(mp3_path))
+        paths.append(mp3_path)
+    return paths
+
+
+def wav_duration_ms(wav_path: Path) -> float:
+    with wave.open(str(wav_path), "rb") as wf:
+        return (wf.getnframes() / wf.getframerate()) * 1000.0
+
+
+def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: float) -> None:
+    raw_wav = wav_out.with_suffix(".raw.wav")
+    ff = ffmpeg_exe()
+    subprocess.run(
+        [ff, "-y", "-loglevel", "error", "-i", str(mp3_path), "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav)],
+        check=True,
+    )
+    dur_ms = wav_duration_ms(raw_wav)
+    if slot_ms > 150 and dur_ms > slot_ms:
+        speed = min(max_speed, dur_ms / slot_ms)
+        subprocess.run(
+            [ff, "-y", "-loglevel", "error", "-i", str(raw_wav), "-filter:a", atempo_chain(speed), "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(wav_out)],
+            check=True,
+        )
+    else:
+        shutil.move(str(raw_wav), str(wav_out))
+
+
+def build_dub_track(entries: list[SrtEntry], mp3_paths: list[Path], total_dur_s: float, tmp_dir: Path, max_speed: float) -> Path:
+    """Assemble all fitted Vietnamese voice clips onto one timeline WAV."""
+    total_samples = max(int(math.ceil(total_dur_s * SAMPLE_RATE)), 1)
+    buf = array.array("h", [0]) * total_samples
+
+    for i, (e, mp3) in enumerate(zip(entries, mp3_paths)):
+        next_start = entries[i + 1].start_ms if i + 1 < len(entries) else int(total_dur_s * 1000)
+        slot_ms = max(e.end_ms - e.start_ms, min(e.end_ms - e.start_ms + 250, next_start - e.start_ms - 40))
+        wav_path = tmp_dir / f"fit_{i:04d}.wav"
+        decode_and_fit(mp3, wav_path, slot_ms, max_speed)
+
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = array.array("h")
+            frames.frombytes(wf.readframes(wf.getnframes()))
+
+        start_idx = int((e.start_ms / 1000.0) * SAMPLE_RATE)
+        limit_idx = int((next_start / 1000.0) * SAMPLE_RATE) if i + 1 < len(entries) else total_samples
+        max_len = max(0, min(len(frames), limit_idx - start_idx))
+        for j in range(max_len):
+            pos = start_idx + j
+            if pos >= len(buf):
+                break
+            val = buf[pos] + frames[j]
+            buf[pos] = max(-32768, min(32767, val))
+
+    dub_wav = tmp_dir / "dub_track.wav"
+    with wave.open(str(dub_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(buf.tobytes())
+    return dub_wav
+
+
+def separate_bgm(video: Path, tmp_dir: Path) -> Path:
+    """Use demucs (two-stems=vocals) to extract clean background music + SFX."""
+    orig_wav = tmp_dir / "orig.wav"
+    subprocess.run(
+        [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ar", str(SAMPLE_RATE), "-ac", "2", str(orig_wav)],
+        check=True,
+    )
+    demucs_out = tmp_dir / "demucs"
+    subprocess.run(
+        [sys.executable, "-m", "demucs", "--two-stems=vocals", "-o", str(demucs_out), str(orig_wav)],
+        check=True,
+    )
+    candidates = list(demucs_out.rglob("no_vocals.wav"))
+    if not candidates:
+        raise RuntimeError("demucs did not produce no_vocals.wav")
+    return candidates[0]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Create Vietnamese dubbed MP4 from video + SRT")
+    ap.add_argument("video", help="Input video file")
+    ap.add_argument("srt", help="Translated Vietnamese SRT file")
+    ap.add_argument("--output", default="output/dubbed.mp4", help="Output MP4 path")
+    ap.add_argument("--voice", default="vi-VN-NamMinhNeural", help="edge-tts voice (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural)")
+    ap.add_argument("--rate", default="+5%", help="edge-tts base speaking rate, e.g. +0%%, +10%%")
+    ap.add_argument("--max-speed", type=float, default=1.45, help="Max auto-fit speedup per cue")
+    ap.add_argument("--separate-vocals", action="store_true", help="Strip original speech with demucs, preserving BGM/SFX")
+    ap.add_argument("--bgm-volume", type=float, default=0.35, help="Background volume when --separate-vocals is used")
+    ap.add_argument("--with-sub", action="store_true", help="Also burn Vietnamese ASS subtitles")
+    ap.add_argument("--mask-mode", default="none", choices=["none", "blur", "box"])
+    ap.add_argument("--mask-box", default=None, help="Normalized x,y,w,h to mask source hardsubs")
+    ap.add_argument("--crf", type=int, default=20)
+    args = ap.parse_args()
+
+    try:
+        import edge_tts  # noqa: F401
+    except ImportError:
+        sys.exit("edge-tts not installed. Run scripts/doctor.py first.")
+
+    video = Path(args.video).resolve()
+    srt_path = Path(args.srt).resolve()
+    out = Path(args.output).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    entries = parse_srt(srt_path.read_text(encoding="utf-8"))
+    if not entries:
+        sys.exit(f"No subtitle entries in {srt_path}")
+
+    width, height, dur_s, has_audio = probe_video(video)
+    if dur_s <= 0:
+        dur_s = (entries[-1].end_ms / 1000.0) + 1.0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        print(f"Synthesizing {len(entries)} cues with {args.voice}...")
+        mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate))
+        dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
+
+        ff = ffmpeg_exe()
+        cmd = [ff, "-y", "-loglevel", "error", "-i", str(video), "-i", str(dub_wav)]
+        if not has_audio:
+            af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"
+        elif args.separate_vocals:
+            bgm = separate_bgm(video, tmp_dir)
+            cmd += ["-i", str(bgm)]
+            af = f"[2:a]volume={args.bgm_volume}[bgm];[1:a]pan=stereo|c0=c0|c1=c0[vox];[bgm][vox]amix=inputs=2:duration=first:normalize=0[aout]"
+        else:
+            af = (
+                "[1:a]pan=stereo|c0=c0|c1=c0,asplit=2[sc][vox];"
+                "[0:a][sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[ducked];"
+                "[ducked][vox]amix=inputs=2:duration=first:normalize=0[aout]"
+            )
+
+        if args.with_sub:
+            (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
+            vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass")
+            if "[v]" not in vf:
+                vf = f"[0:v]{vf}[v]"
+            fc = f"{vf};{af}"
+            cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy"]
+
+        cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)]
+        subprocess.run(cmd, cwd=tmp_dir, check=True)
+
+    print("Rendered dubbed video:", out)
+
+
+if __name__ == "__main__":
+    main()
