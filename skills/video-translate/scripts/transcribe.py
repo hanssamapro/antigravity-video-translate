@@ -49,6 +49,7 @@ def main() -> None:
     ap.add_argument("--model", default="medium", help="Whisper model size: tiny, base, small, medium, large-v3")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     ap.add_argument("--compute-type", default="auto", help="float16, int8, float32, or auto")
+    ap.add_argument("--vad", action="store_true", help="Enable Silero VAD filter (may skip soft/BGM-mixed speech)")
     args = ap.parse_args()
 
     try:
@@ -75,12 +76,17 @@ def main() -> None:
         extract_wav(video, wav)
         audio_arr = load_wav_float32(wav)
         emit_progress(25, "Đang nhận diện giọng nói...")
-        segments, info = model.transcribe(
-            audio_arr,
-            language=args.lang,
-            vad_filter=True,
-            vad_parameters={"threshold": 0.45, "min_silence_duration_ms": 250, "speech_pad_ms": 100},
-        )
+        transcribe_kwargs = {
+            "language": args.lang,
+            "condition_on_previous_text": True,
+            "no_speech_threshold": 0.75,
+        }
+        if args.vad:
+            transcribe_kwargs["vad_filter"] = True
+            transcribe_kwargs["vad_parameters"] = {"threshold": 0.25, "min_silence_duration_ms": 250, "speech_pad_ms": 100}
+        else:
+            transcribe_kwargs["vad_filter"] = False
+        segments, info = model.transcribe(audio_arr, **transcribe_kwargs)
         print(f"Detected language: {info.language} (prob {info.language_probability:.2f})", flush=True)
         entries = []
         last_pct = 25
