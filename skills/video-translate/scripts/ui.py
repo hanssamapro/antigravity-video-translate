@@ -542,8 +542,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="card-head">
         <h2 class="card-title"><span class="step-tag">03</span> Phụ đề (vi.srt)</h2>
         <div style="display:flex;gap:8px;align-items:center;">
+          <span id="srtStatusPill" class="pill" style="display:none;"></span>
           <a id="srtDownload" href="#" style="display:none;font-size:12px;color:#38bdf8;font-weight:600;text-decoration:none;">⬇ Tải vi.srt</a>
-          <button class="secondary" onclick="saveViSrt()">Lưu</button>
+          <button class="secondary" onclick="saveViSrt(false)">Cập nhật vi.srt</button>
         </div>
       </div>
       <div class="srt-scroll">
@@ -841,7 +842,15 @@ function runTranslate() {
   });
 }
 
-function runRenderSub() {
+async function ensureViSrtSynced() {
+  if (srtDirty || hasViSrt) {
+    return await saveViSrt(true);
+  }
+  return true;
+}
+
+async function runRenderSub() {
+  if (!(await ensureViSrtSynced())) return;
   postJson('/api/render_sub', {
     backend: document.getElementById('trBackend').value,
     model: document.getElementById('geminiModel').value,
@@ -851,7 +860,8 @@ function runRenderSub() {
   });
 }
 
-function runDub() {
+async function runDub() {
+  if (!(await ensureViSrtSynced())) return;
   postJson('/api/dub', {
     backend: document.getElementById('trBackend').value,
     model: document.getElementById('geminiModel').value,
@@ -865,7 +875,8 @@ function runDub() {
   });
 }
 
-function runDubAudio() {
+async function runDubAudio() {
+  if (!(await ensureViSrtSynced())) return;
   postJson('/api/dub_audio', {
     backend: document.getElementById('trBackend').value,
     model: document.getElementById('geminiModel').value,
@@ -919,6 +930,28 @@ function updateStepBox(key, s) {
   }
 }
 
+let hasViSrt = false;
+let srtDirty = false;
+
+function setSrtStatus(text, color) {
+  const p = document.getElementById('srtStatusPill');
+  if (!text) {
+    p.style.display = 'none';
+    return;
+  }
+  p.style.display = 'inline-block';
+  p.textContent = text;
+  p.style.color = color || '';
+}
+
+document.getElementById('srtBody').addEventListener('input', () => {
+  srtDirty = true;
+  setSrtStatus('Chưa lưu ●', '#f59e0b');
+});
+document.getElementById('srtBody').addEventListener('change', () => {
+  if (srtDirty) saveViSrt(true);
+});
+
 async function loadSrts() {
   const res = await fetch('/api/srt');
   const data = await res.json();
@@ -934,6 +967,9 @@ async function loadSrts() {
     tr.innerHTML = `<td>${v.time_label}</td><td>${(s.text||'').replace(/</g,'&lt;')}</td><td><input type="text" value="${(v.text||'').replace(/"/g,'&quot;')}" /></td>`;
     tbody.appendChild(tr);
   }
+  hasViSrt = data.vi.length > 0;
+  srtDirty = false;
+  setSrtStatus(hasViSrt ? 'Đã đồng bộ vi.srt' : '', '#94a3b8');
   const srtDl = document.getElementById('srtDownload');
   if (data.vi.length && activeProject) {
     srtDl.href = '/media/' + encodeURIComponent(activeProject + '/vi.srt') + '?download=1&_=' + Date.now();
@@ -943,15 +979,28 @@ async function loadSrts() {
   }
 }
 
-async function saveViSrt() {
+async function saveViSrt(silent = false) {
   const rows = [...document.querySelectorAll('#srtBody tr')].map((tr, i) => ({
     index: i + 1,
     start_ms: Number(tr.dataset.start),
     end_ms: Number(tr.dataset.end),
     text: tr.querySelector('input').value
   }));
-  await postJson('/api/save_srt', { entries: rows });
-  alert('Đã lưu vi.srt');
+  if (!rows.length) {
+    if (!silent) alert('Chưa có dữ liệu phụ đề để lưu.');
+    return false;
+  }
+  const data = await postJson('/api/save_srt', { entries: rows });
+  if (!data || data.error || !data.ok) return false;
+  hasViSrt = true;
+  srtDirty = false;
+  setSrtStatus('Đã cập nhật vi.srt ✓', '#4ade80');
+  const srtDl = document.getElementById('srtDownload');
+  if (activeProject) {
+    srtDl.href = '/media/' + encodeURIComponent(activeProject + '/vi.srt') + '?download=1&_=' + Date.now();
+    srtDl.style.display = 'inline-block';
+  }
+  return true;
 }
 
 function fmtDuration(sec) {
@@ -1021,7 +1070,7 @@ setInterval(async () => {
     if (st.srt_ts && st.srt_ts !== lastSrtTs) {
       lastSrtTs = st.srt_ts;
       loadSrts();
-    } else if (wasRunning && !st.running && st.exit_code === 0) {
+    } else if (wasRunning && !st.running && st.exit_code === 0 && !srtDirty) {
       loadSrts();
     }
     wasRunning = Boolean(st.running);
@@ -1178,7 +1227,7 @@ def make_handler(workdir: Path):
             if meta_file.exists():
                 try:
                     meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                    if meta.get("backend") == "google":
+                    if meta.get("backend") == "google" and not meta.get("edited"):
                         return False, "Phụ đề vi.srt hiện đang là bản dịch Google cũ (chưa dịch bằng Gemini API)! Hãy bấm 'Dịch sang tiếng Việt' bằng Gemini trước khi render.", None
                 except Exception:
                     pass
@@ -1432,13 +1481,25 @@ def make_handler(workdir: Path):
                 return
 
             if parsed.path == "/api/save_srt":
-                entries = [SrtEntry(e["index"], e["start_ms"], e["end_ms"], e["text"]) for e in body.get("entries", [])]
+                raw_entries = body.get("entries", [])
+                if not raw_entries:
+                    self._send_json({"error": "Chưa có dòng phụ đề nào để cập nhật."}, status=400)
+                    return
+                entries = [SrtEntry(e["index"], e["start_ms"], e["end_ms"], e["text"]) for e in raw_entries]
                 vi_path = pdir / "vi.srt"
                 vi_path.write_text(format_srt(entries), encoding="utf-8")
-                (pdir / ".srt_meta.json").write_text(
-                    json.dumps({"backend": "manual", "vi_mtime": vi_path.stat().st_mtime}, ensure_ascii=False),
-                    encoding="utf-8",
-                )
+                meta_path = pdir / ".srt_meta.json"
+                meta = {"backend": "manual"}
+                if meta_path.exists():
+                    try:
+                        prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(prev_meta, dict) and prev_meta.get("backend"):
+                            meta["backend"] = prev_meta["backend"]
+                    except Exception:
+                        pass
+                meta["edited"] = True
+                meta["vi_mtime"] = vi_path.stat().st_mtime
+                meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
                 self._send_json({"ok": True})
                 return
 
