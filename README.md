@@ -112,6 +112,7 @@ python skills/video-translate/scripts/dub.py - work/vi.srt --audio-only --output
 ├── Create_Shortcut.bat           # Tạo shortcut "Video Translate.lnk" gắn icon assets/app.ico
 ├── assets/app.ico                # Icon studio cho shortcut và trình khởi chạy
 ├── .env.example                  # File mẫu hướng dẫn khai báo 1 hoặc nhiều Gemini API Key
+├── CHECKLIST.md                  # Checklist lộ trình nâng cấp local (Audio/TTS, NVENC, Batch, Agent)
 ├── plugin.json                   # Metadata plugin cho Google Antigravity
 ├── .gitignore                    # Chặn workspace/, *.mp4, *.srt, *.lnk, .env, .gemini_keys.json
 └── skills/video-translate/
