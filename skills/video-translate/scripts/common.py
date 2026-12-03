@@ -9,6 +9,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def ensure_utf8_stdio() -> None:
+    """Force UTF-8 stdout/stderr on Windows piped subprocesses to avoid cp1252 crashes."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+ensure_utf8_stdio()
+
+
 @dataclass
 class SrtEntry:
     index: int

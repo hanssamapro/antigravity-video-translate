@@ -79,6 +79,8 @@ def run_job(
         try:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
             if extra_env:
                 env.update(extra_env)
             proc = subprocess.Popen(
