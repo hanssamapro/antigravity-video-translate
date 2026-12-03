@@ -88,7 +88,7 @@ def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: flo
     subprocess.run(
         [
             ff, "-y", "-loglevel", "error", "-i", str(mp3_path),
-            "-af", "silenceremove=start_periods=1:start_threshold=-45dB",
+            "-af", "silenceremove=start_periods=1:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_threshold=-45dB,areverse",
             "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav),
         ],
         check=True,
@@ -117,7 +117,9 @@ def build_dub_track(entries: list[SrtEntry], mp3_paths: list[Path], total_dur_s:
 
     for i, (e, mp3) in enumerate(zip(entries, mp3_paths)):
         next_start = entries[i + 1].start_ms if i + 1 < len(entries) else int(total_dur_s * 1000)
-        slot_ms = max(e.end_ms - e.start_ms, min(e.end_ms - e.start_ms + 250, next_start - e.start_ms - 40))
+        orig_dur = max(200, e.end_ms - e.start_ms)
+        gap_limit = next_start - e.start_ms - 30
+        slot_ms = min(orig_dur + 250, gap_limit) if gap_limit > 250 else orig_dur
         wav_path = tmp_dir / f"fit_{i:04d}.wav"
         decode_and_fit(mp3, wav_path, slot_ms, max_speed)
 
@@ -127,12 +129,17 @@ def build_dub_track(entries: list[SrtEntry], mp3_paths: list[Path], total_dur_s:
 
         start_idx = int((e.start_ms / 1000.0) * SAMPLE_RATE)
         limit_idx = int((next_start / 1000.0) * SAMPLE_RATE) if i + 1 < len(entries) else total_samples
-        max_len = max(0, min(len(frames), limit_idx - start_idx))
+        avail = max(0, limit_idx - start_idx)
+        max_len = min(len(frames), avail)
+        fade_len = min(int(0.01 * SAMPLE_RATE), max_len) if len(frames) > avail else 0
         for j in range(max_len):
             pos = start_idx + j
             if pos >= len(buf):
                 break
-            val = buf[pos] + frames[j]
+            sample = frames[j]
+            if fade_len and j >= max_len - fade_len:
+                sample = int(sample * ((max_len - j) / fade_len))
+            val = buf[pos] + sample
             buf[pos] = max(-32768, min(32767, val))
 
     dub_wav = tmp_dir / "dub_track.wav"
@@ -170,7 +177,7 @@ def main() -> None:
     ap.add_argument("--audio-only", action="store_true", help="Export only the synced Vietnamese voiceover audio file (skip video render)")
     ap.add_argument("--voice", default="vi-VN-NamMinhNeural", help="edge-tts voice (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural)")
     ap.add_argument("--rate", default="+5%", help="edge-tts base speaking rate, e.g. +0%%, +10%%")
-    ap.add_argument("--max-speed", type=float, default=1.45, help="Max auto-fit speedup per cue")
+    ap.add_argument("--max-speed", type=float, default=1.6, help="Max auto-fit speedup per cue")
     ap.add_argument("--separate-vocals", action="store_true", help="Strip original speech with demucs, preserving BGM/SFX")
     ap.add_argument("--bgm-volume", type=float, default=0.35, help="Background volume when --separate-vocals is used")
     ap.add_argument("--with-sub", action="store_true", help="Also burn Vietnamese ASS subtitles")

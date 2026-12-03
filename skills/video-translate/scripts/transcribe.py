@@ -79,7 +79,7 @@ def main() -> None:
             audio_arr,
             language=args.lang,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
+            vad_parameters={"threshold": 0.45, "min_silence_duration_ms": 250, "speech_pad_ms": 100},
         )
         print(f"Detected language: {info.language} (prob {info.language_probability:.2f})", flush=True)
         entries = []
