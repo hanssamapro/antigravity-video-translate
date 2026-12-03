@@ -52,6 +52,23 @@ python skills\video-translate\scripts\ui.py --workdir workspace --port 8765
 
 Trình duyệt sẽ tự mở tại `http://127.0.0.1:8765`.
 
+### 3. Tạo file `.env` (1 hoặc nhiều Gemini API Key)
+
+Lấy key miễn phí tại [Google AI Studio](https://aistudio.google.com/apikey), sau đó tạo file `.env` (có thể copy từ [`.env.example`](.env.example)) theo **1 trong các cách sau**:
+
+```env
+# Cách 1 (Khuyên dùng): nhiều key cách nhau dấu phẩy để tự động xoay vòng khi gặp 429 / hết quota
+GEMINI_API_KEYS=AIzaSy_key_1,AIzaSy_key_2,AIzaSy_key_3
+
+# Cách 2: khai báo 1 key hoặc nhiều dòng đánh số
+GEMINI_API_KEY_1=AIzaSy_key_1
+GEMINI_API_KEY_2=AIzaSy_key_2
+```
+
+- **Hỗ trợ thêm**: file `.txt` (mỗi dòng 1 key `AIza...`) hoặc `.json` (`["AIza...", ...]`).
+- **Cách nạp vào Web UI**: ở khung **02 · Tách thoại & Dịch phụ đề**, bấm nút **`Nạp .env`** rồi chọn file `.env` vừa tạo (key sẽ được lưu riêng trong `workspace/.gemini_keys.json`, không bị đẩy lên Git).
+- **Cách dùng qua CLI**: truyền `--env-file .env` cho `translate_srt.py`.
+
 ---
 
 ## Quy trình sử dụng nhanh trên Web UI
@@ -94,6 +111,7 @@ python skills/video-translate/scripts/dub.py - work/vi.srt --audio-only --output
 ├── VideoTranslate.bat            # Khởi động nhanh Web UI trên Windows (port 8765)
 ├── Create_Shortcut.bat           # Tạo shortcut "Video Translate.lnk" gắn icon assets/app.ico
 ├── assets/app.ico                # Icon studio cho shortcut và trình khởi chạy
+├── .env.example                  # File mẫu hướng dẫn khai báo 1 hoặc nhiều Gemini API Key
 ├── plugin.json                   # Metadata plugin cho Google Antigravity
 ├── .gitignore                    # Chặn workspace/, *.mp4, *.srt, *.lnk, .env, .gemini_keys.json
 └── skills/video-translate/
