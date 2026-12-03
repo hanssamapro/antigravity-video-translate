@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """Transcribe video speech locally into an SRT file using faster-whisper (0 LLM tokens)."""
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
+import wave
 from pathlib import Path
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 from common import SrtEntry, emit_progress, ffmpeg_exe, format_srt, probe_video
 
 
 def extract_wav(video: Path, wav: Path) -> None:
     subprocess.run(
-        [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", str(wav)],
+        [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
         check=True,
     )
+
+
+def load_wav_float32(wav: Path):
+    import numpy as np
+
+    with wave.open(str(wav), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
 def pick_device(device: str, compute_type: str) -> tuple[str, str]:
@@ -48,19 +60,23 @@ def main() -> None:
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    _, _, total_dur_s, has_audio = probe_video(video)
+    if not has_audio:
+        sys.exit("Video này không có track âm thanh để tách thoại.")
+
     device, compute_type = pick_device(args.device, args.compute_type)
     emit_progress(8, f"Đang nạp model Whisper '{args.model}' ({device})...")
     print(f"Loading faster-whisper '{args.model}' on {device} ({compute_type})...", flush=True)
     model = WhisperModel(args.model, device=device, compute_type=compute_type)
-    _, _, total_dur_s, _ = probe_video(video)
 
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "audio_16k.wav"
         emit_progress(18, "Đang tách âm thanh 16kHz...")
         extract_wav(video, wav)
+        audio_arr = load_wav_float32(wav)
         emit_progress(25, "Đang nhận diện giọng nói...")
         segments, info = model.transcribe(
-            str(wav),
+            audio_arr,
             language=args.lang,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
