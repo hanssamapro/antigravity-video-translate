@@ -70,15 +70,105 @@ def slugify_name(name: str) -> str:
     return slug or f"video-{int(time.time())}"
 
 
+def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[tuple[int, int, int, int, int]]:
+    """Return candidate subtitle bands (r0, r1, x0, x1, total_toggles) in a bottom-crop grayscale frame."""
+    row_spans: list[tuple[int, int, int, int]] = []
+    gap_thr = max(6, scan_w // 36)
+    merge_thr = max(10, scan_w // 24)
+    min_span = max(12, scan_w // 22)
+
+    for r in range(1, scan_h - 1):
+        off = r * scan_w
+        xs: list[int] = []
+        for c in range(2, scan_w - 2):
+            if frame[off + c] < 200:
+                continue
+            if (
+                frame[off + c - 2] <= 105
+                or frame[off + c + 2] <= 105
+                or frame[off - scan_w + c] <= 105
+                or frame[off + scan_w + c] <= 105
+            ):
+                xs.append(c)
+        if len(xs) < 6:
+            continue
+        xs.sort()
+        runs: list[list[int]] = [[xs[0]]]
+        for c in xs[1:]:
+            if c - runs[-1][-1] <= gap_thr:
+                runs[-1].append(c)
+            else:
+                runs.append([c])
+        dense_runs = [rn for rn in runs if len(rn) >= 2 and (rn[-1] - rn[0]) >= max(3, scan_w // 120)]
+        if not dense_runs:
+            continue
+        merged_runs: list[list[int]] = [list(dense_runs[0])]
+        for rn in dense_runs[1:]:
+            if rn[0] - merged_runs[-1][-1] <= merge_thr:
+                merged_runs[-1].extend(rn)
+            else:
+                merged_runs.append(list(rn))
+
+        best_run = None
+        best_r_score = -1.0
+        best_toggles = 0
+        for rn in merged_runs:
+            lo, hi = rn[0], rn[-1]
+            span = hi - lo
+            if not (min_span <= span <= int(scan_w * 0.85)):
+                continue
+            # Count horizontal bright<->dark glyph toggles across [lo..hi] to reject solid roofs/clouds
+            toggles = 0
+            prev_hi = frame[off + lo] >= 185
+            for cc in range(lo + 1, hi + 1):
+                cur_hi = frame[off + cc] >= 185
+                if cur_hi != prev_hi:
+                    toggles += 1
+                    prev_hi = cur_hi
+            if toggles < 6:
+                continue
+            c_norm = (lo + hi) / (2.0 * scan_w)
+            r_score = span * (1.25 if abs(c_norm - 0.5) <= 0.22 else 0.7) + toggles * 2.0
+            if r_score > best_r_score:
+                best_r_score = r_score
+                best_run = rn
+                best_toggles = toggles
+
+        if best_run is not None:
+            row_spans.append((r, best_run[0], best_run[-1], best_toggles))
+
+    if not row_spans:
+        return []
+
+    bands: list[list[tuple[int, int, int, int]]] = [[row_spans[0]]]
+    row_gap = max(2, scan_h // 45)
+    for item in row_spans[1:]:
+        if item[0] - bands[-1][-1][0] <= row_gap:
+            bands[-1].append(item)
+        else:
+            bands.append([item])
+
+    out: list[tuple[int, int, int, int, int]] = []
+    for band in bands:
+        r0, r1 = band[0][0], band[-1][0]
+        band_h = r1 - r0 + 1
+        if band_h < 3 or band_h > int(scan_h * 0.35):
+            continue
+        x0 = min(b[1] for b in band)
+        x1 = max(b[2] for b in band)
+        out.append((r0, r1, x0, x1, sum(b[3] for b in band)))
+    return out
+
+
 def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
-    """Scan lower half of video frames to find the timestamp and box of the widest bright subtitle."""
+    """Find the longest subtitle frame and wrap it in a box with equal 4-side pixel padding."""
     width, height, dur_s, _ = probe_video(video)
     if dur_s <= 0:
-        return {"time_s": 2.0, "box": "0.05,0.75,0.90,0.14", "method": "default"}
+        return {"time_s": 2.0, "box": "0.05,0.75,0.90,0.14", "duration_s": 0.0, "detected": False}
 
     y_frac = 0.55
     h_frac = 0.43
-    scan_w = 320
+    scan_w = 480
     scan_h = max(32, int(round((height * h_frac / max(1, width)) * scan_w)) & ~1)
     fps = max(0.25, min(1.5, 65.0 / max(1.0, dur_s)))
 
@@ -109,108 +199,100 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
 
     best_score = -1.0
     best_t = min(2.0, dur_s * 0.5)
-    best_box = (0.05, 0.75, 0.90, 0.14)
+    best_norm_glyphs: tuple[float, float, float, float] | None = None
 
     for fi in range(n_frames):
         t_s = (fi + 0.5) / fps
         if t_s > dur_s:
             break
         frame = raw[fi * frame_bytes : (fi + 1) * frame_bytes]
-        row_spans: list[tuple[int, int, int, int]] = []
-        for r in range(1, scan_h - 1):
-            off = r * scan_w
-            xs: list[int] = []
-            for c in range(2, scan_w - 2):
-                v = frame[off + c]
-                if v < 185:
-                    continue
-                # Require sharp dark outline/contrast nearby so clouds/walls don't count as text
-                if (
-                    frame[off + c - 2] <= 115
-                    or frame[off + c + 2] <= 115
-                    or frame[off - scan_w + c] <= 115
-                    or frame[off + scan_w + c] <= 115
-                ):
-                    xs.append(c)
-            if len(xs) >= 6:
-                xs.sort()
-                # Cluster horizontal stroke pixels so stray background edges don't inflate subtitle width
-                runs: list[list[int]] = [[xs[0]]]
-                for c in xs[1:]:
-                    if c - runs[-1][-1] <= 14:
-                        runs[-1].append(c)
-                    else:
-                        runs.append([c])
-                # Merge clusters whose center/span belongs to the main subtitle group, dropping isolated small edge blobs
-                dense_runs = [rn for rn in runs if len(rn) >= 4 and (rn[-1] - rn[0]) >= 6]
-                if not dense_runs:
-                    continue
-                # Pick the widest / most centered contiguous cluster (or merge two adjacent words within 22px)
-                merged_runs: list[list[int]] = [list(dense_runs[0])]
-                for rn in dense_runs[1:]:
-                    if rn[0] - merged_runs[-1][-1] <= 20:
-                        merged_runs[-1].extend(rn)
-                    else:
-                        merged_runs.append(list(rn))
-                best_run = max(
-                    merged_runs,
-                    key=lambda rn: (rn[-1] - rn[0]) * (1.25 if abs(((rn[0] + rn[-1]) / (2.0 * scan_w)) - 0.5) <= 0.22 else 0.7),
-                )
-                lo, hi = best_run[0], best_run[-1]
-                span = hi - lo
-                if 16 <= span <= int(scan_w * 0.85):
-                    row_spans.append((r, lo, hi, len(best_run)))
-
-        if not row_spans:
-            continue
-
-        # Group contiguous text rows into subtitle bands
-        bands: list[list[tuple[int, int, int, int]]] = [[row_spans[0]]]
-        for item in row_spans[1:]:
-            if item[0] - bands[-1][-1][0] <= 3:
-                bands[-1].append(item)
-            else:
-                bands.append([item])
-
-        for band in bands:
-            r0, r1 = band[0][0], band[-1][0]
-            band_h = r1 - r0 + 1
-            if band_h < 3 or band_h > int(scan_h * 0.45):
-                continue
-            x0 = min(b[1] for b in band)
-            x1 = max(b[2] for b in band)
+        for r0, r1, x0, x1, total_toggles in _measure_sub_band_in_frame(frame, scan_w, scan_h):
             w_span = x1 - x0
-            total_px = sum(b[3] for b in band)
-            # Favor wide, bottom-centered subtitle bands
             center_x = (x0 + x1) / (2.0 * scan_w)
-            center_bonus = 1.15 if 0.30 <= center_x <= 0.70 else 0.75
+            center_y = y_frac + ((r0 + r1) / (2.0 * scan_h)) * h_frac
+            center_bonus = 1.20 if 0.30 <= center_x <= 0.70 else 0.70
+            y_bonus = 1.20 if center_y >= 0.78 else 0.75
             srt_bonus = 1.0
             if max_cue_len > 0:
                 for st_s, en_s, clen in srt_windows:
                     if st_s <= t_s <= en_s:
                         srt_bonus = 1.0 + 0.35 * (clen / max_cue_len)
                         break
-            score = w_span * center_bonus * srt_bonus + min(40.0, total_px * 0.15)
+            score = w_span * center_bonus * y_bonus * srt_bonus + min(15.0, total_toggles * 0.1)
             if score > best_score:
                 best_score = score
                 best_t = round(min(max(0.0, t_s), max(0.0, dur_s - 0.1)), 2)
-                bx = max(0.02, (x0 / scan_w) - 0.05)
-                bw = min(0.96 - bx, ((x1 - x0) / scan_w) + 0.10)
-                if 0.42 <= (bx + bw / 2.0) <= 0.58:
-                    half_w = min(0.48, max(0.50 - bx, (bx + bw) - 0.50))
-                    bx = max(0.02, 0.50 - half_w)
-                    bw = min(0.96 - bx, half_w * 2.0)
-                by = max(0.50, y_frac + (r0 / scan_h) * h_frac - 0.025)
-                bh = min(0.98 - by, ((r1 - r0 + 1) / scan_h) * h_frac + 0.05)
-                best_box = (round(bx, 2), round(by, 2), round(bw, 2), round(bh, 2))
+                best_norm_glyphs = (
+                    x0 / scan_w,
+                    y_frac + (r0 / scan_h) * h_frac,
+                    x1 / scan_w,
+                    y_frac + ((r1 + 1) / scan_h) * h_frac,
+                )
 
     if best_score < 0 and srt_windows:
         longest_cue = max(srt_windows, key=lambda w: w[2])
         best_t = round((longest_cue[0] + longest_cue[1]) / 2.0, 2)
 
+    # Pass 2: refine exact glyph bounds at 640px across best visual frame and longest SRT cue midpoints
+    probe_times = [best_t]
+    if srt_windows:
+        for st_s, en_s, _ in sorted(srt_windows, key=lambda w: w[2], reverse=True)[:3]:
+            mid_t = round((st_s + en_s) / 2.0, 2)
+            if all(abs(mid_t - pt) > 0.3 for pt in probe_times):
+                probe_times.append(mid_t)
+
+    hi_w = min(width, 640)
+    hi_h = max(48, int(round((height * h_frac / max(1, width)) * hi_w)) & ~1)
+    vf_hi = f"crop=w=iw:h=trunc(ih*{h_frac}/2)*2:x=0:y=trunc(ih*{y_frac}/2)*2,scale={hi_w}:{hi_h},format=gray"
+    best_p2_span = -1.0
+    for pt in probe_times:
+        p2 = subprocess.run(
+            [ffmpeg_exe(), "-v", "error", "-ss", f"{pt:.3f}", "-i", str(video), "-frames:v", "1", "-vf", vf_hi, "-f", "rawvideo", "pipe:1"],
+            capture_output=True,
+            check=False,
+        )
+        raw2 = p2.stdout or b""
+        if len(raw2) < hi_w * hi_h:
+            continue
+        bands2 = _measure_sub_band_in_frame(raw2[: hi_w * hi_h], hi_w, hi_h)
+        if not bands2:
+            continue
+        cand = max(
+            bands2,
+            key=lambda b: (b[3] - b[2]) * (1.25 if 0.30 <= ((b[2] + b[3]) / (2.0 * hi_w)) <= 0.70 else 0.70) * (1.20 if (y_frac + ((b[0] + b[1]) / (2.0 * hi_h)) * h_frac) >= 0.78 else 0.75),
+        )
+        r0, r1, x0, x1, _ = cand
+        cy = y_frac + ((r0 + r1) / (2.0 * hi_h)) * h_frac
+        cx = (x0 + x1) / (2.0 * hi_w)
+        c_score = (x1 - x0) * (1.25 if 0.30 <= cx <= 0.70 else 0.70) * (1.20 if cy >= 0.78 else 0.75)
+        if c_score > best_p2_span:
+            best_p2_span = c_score
+            best_t = pt
+            best_score = max(best_score, c_score)
+            best_norm_glyphs = (
+                x0 / hi_w,
+                y_frac + (r0 / hi_h) * h_frac,
+                x1 / hi_w,
+                y_frac + ((r1 + 1) / hi_h) * h_frac,
+            )
+
+    if best_norm_glyphs is not None:
+        gx0, gy0, gx1, gy1 = best_norm_glyphs
+        # Equal pixel padding on all 4 sides (left == right == top == bottom)
+        pad_px = max(14, round(min(width, height) * 0.020))
+        px_x = pad_px / max(1, width)
+        px_y = pad_px / max(1, height)
+        bx = max(0.01, gx0 - px_x)
+        bx2 = min(0.99, gx1 + px_x)
+        by = max(0.45, gy0 - px_y)
+        by2 = min(0.99, gy1 + px_y)
+        best_box = (round(bx, 3), round(by, 3), round(bx2 - bx, 3), round(by2 - by, 3))
+    else:
+        best_box = (0.05, 0.75, 0.90, 0.14)
+
     return {
         "time_s": round(best_t, 2),
-        "box": ",".join(f"{v:.2f}" for v in best_box),
+        "box": ",".join(f"{v:.3f}" for v in best_box),
         "duration_s": round(dur_s, 2),
         "detected": best_score >= 0,
     }
@@ -549,7 +631,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button id="srcPlayBtn" class="secondary" type="button" onclick="toggleSrcPlay()" style="width:36px;padding:0;">▶</button>
         <input type="range" id="srcSeek" min="0" max="100" step="0.05" value="0" />
         <span id="srcTimeLabel" class="pill">00:00 / 00:00</span>
-        <button id="detectLongestBtn" class="secondary" type="button" onclick="detectLongestSub()">Tìm sub dài nhất</button>
+        <button id="detectLongestBtn" class="secondary" type="button" onclick="detectLongestSub()">Tìm &amp; khoanh sub</button>
       </div>
 
       <div class="form-4">
@@ -867,18 +949,26 @@ function toggleSrcPlay() {
   if (srcVid.paused) srcVid.play(); else srcVid.pause();
 }
 
-async function detectLongestSub() {
-  if (!activeProject) return alert('Chưa có video nào.');
+async function detectLongestSub(silent = false) {
+  if (!activeProject) {
+    if (!silent) alert('Chưa có video nào.');
+    return;
+  }
   const btn = document.getElementById('detectLongestBtn');
   const prev = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Đang dò...';
   try {
-    const data = await postJson('/api/detect_longest_sub', {});
-    if (data && data.ok) {
+    const r = await fetch('/api/detect_longest_sub', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+    });
+    const data = await r.json();
+    if (r.ok && data && data.ok) {
       const t = Number(data.time_s || 0);
       document.getElementById('frameTime').value = t.toFixed(1);
-      if (data.box) document.getElementById('maskBox').value = data.box;
+      if (data.box && (data.detected || !silent)) {
+        document.getElementById('maskBox').value = data.box;
+      }
       if (srcVideoReady) {
         srcVid.pause();
         srcVid.currentTime = t;
@@ -887,6 +977,8 @@ async function detectLongestSub() {
         loadFrameFallback();
       }
       redrawFrame();
+    } else if (!silent && data && data.error) {
+      alert(data.error);
     }
   } finally {
     btn.disabled = false;
@@ -929,6 +1021,7 @@ async function uploadVideo() {
   setSourceVideo(data.video_rel || '');
   loadSrts();
   clearOutputPlayer();
+  detectLongestSub(true);
 }
 
 function syncProjectsDropdown(projects, cur) {
