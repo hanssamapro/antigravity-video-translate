@@ -288,8 +288,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label>Kiểu che
           <select id="maskMode">
             <option value="none">Không che</option>
-            <option value="blur" selected>Làm mờ</option>
-            <option value="box">Hộp tối</option>
+            <option value="blur" selected>Làm mờ (Blur)</option>
+            <option value="box">Hộp tối (Box)</option>
           </select>
         </label>
         <label>Tọa độ (x, y, w, h)
@@ -319,17 +319,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
           <label>Model
             <select id="whisperModel">
-              <option value="tiny">tiny</option>
-              <option value="small" selected>small</option>
-              <option value="medium">medium</option>
-              <option value="large-v3">large-v3</option>
+              <option value="tiny">tiny (Rất nhanh, nhẹ)</option>
+              <option value="small" selected>small (Cân bằng)</option>
+              <option value="medium">medium (Chuẩn hơn)</option>
+              <option value="large-v3">large-v3 (Nặng, cần GPU)</option>
             </select>
           </label>
           <label>Thiết bị
             <select id="device">
-              <option value="auto" selected>auto</option>
-              <option value="cpu">cpu</option>
-              <option value="cuda">cuda</option>
+              <option value="auto" selected>auto (Tự chọn)</option>
+              <option value="cpu">cpu (Máy thường)</option>
+              <option value="cuda">cuda (GPU NVIDIA)</option>
             </select>
           </label>
         </div>
@@ -343,18 +343,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="form-2">
           <label>Công cụ
             <select id="trBackend" onchange="toggleTranslateFields()">
-              <option value="gemini" selected>Gemini API</option>
-              <option value="google">Google Dịch</option>
-              <option value="ollama">Ollama</option>
+              <option value="gemini" selected>Gemini API (Hiểu ngữ cảnh)</option>
+              <option value="google">Google Dịch (Miễn phí)</option>
+              <option value="ollama">Ollama (Local offline)</option>
             </select>
           </label>
           <label id="geminiModelWrap">Model
             <select id="geminiModel">
-              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite</option>
-              <option value="gemini-3.5-flash">gemini-3.5-flash</option>
-              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-              <option value="gemini-pro-latest">gemini-pro-latest</option>
+              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Nhanh, Free OK)</option>
+              <option value="gemini-3.5-flash">gemini-3.5-flash (Cân bằng)</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash (Thế hệ mới)</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Dự phòng)</option>
+              <option value="gemini-pro-latest">gemini-pro-latest (Pro, cần trả phí)</option>
             </select>
           </label>
           <label id="ollamaModelWrap" style="display:none;">Model
@@ -375,13 +375,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="row">
           <label id="genreWrap" style="flex:1;min-width:200px;">Văn phong
             <select id="trGenre">
-              <option value="auto" selected>Tự động theo ngữ cảnh</option>
-              <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)">Drama / Ngôn tình</option>
-              <option value="tu tiên / cổ trang (huynh - muội, tại hạ - các hạ, sư phụ - đồ nhi)">Tu tiên / Cổ trang</option>
-              <option value="công sở / đời thường hài hước, bắt trend TikTok tự nhiên">Hài hước / Đời thường</option>
-              <option value="thú cưng nhân hóa hài hước (con sen - trẫm - tui)">Thú cưng nhân hóa</option>
-              <option value="kinh dị / tâm linh, câu ngắn dứt khoát lạnh gáy">Kinh dị / Tâm linh</option>
-              <option value="review / thuyết minh kiến thức mạch lạc, nhấn hook">Review / Thuyết minh</option>
+              <option value="auto" selected>Tự động (Theo ngữ cảnh SRT)</option>
+              <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)">Drama / Ngôn tình (anh - em)</option>
+              <option value="tu tiên / cổ trang (huynh - muội, tại hạ - các hạ, sư phụ - đồ nhi)">Tu tiên / Cổ trang (huynh - muội)</option>
+              <option value="công sở / đời thường hài hước, bắt trend TikTok tự nhiên">Hài hước / Đời thường (tự nhiên)</option>
+              <option value="thú cưng nhân hóa hài hước (con sen - trẫm - tui)">Thú cưng (con sen - trẫm)</option>
+              <option value="kinh dị / tâm linh, câu ngắn dứt khoát lạnh gáy">Kinh dị / Tâm linh (ngắn, rợn)</option>
+              <option value="review / thuyết minh kiến thức mạch lạc, nhấn hook">Review / Thuyết minh (mạch lạc)</option>
             </select>
           </label>
           <button class="secondary" type="button" onclick="loadSrts()">Tải lại SRT</button>
