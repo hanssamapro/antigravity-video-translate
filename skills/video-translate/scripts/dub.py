@@ -13,7 +13,18 @@ import tempfile
 import wave
 from pathlib import Path
 
-from common import SrtEntry, build_ass, emit_progress, ffmpeg_exe, parse_srt, probe_video, run_ffmpeg_with_progress
+from common import (
+    SrtEntry,
+    build_ass,
+    compute_cue_slot_ms,
+    emit_progress,
+    ensure_demucs_stems,
+    ffmpeg_exe,
+    parse_srt,
+    probe_video,
+    run_ffmpeg_with_progress,
+    run_video_render_with_fallback,
+)
 from render_sub import build_video_filter
 
 SAMPLE_RATE = 44100
@@ -47,35 +58,38 @@ def atempo_chain(speed: float) -> str:
     return ",".join(stages)
 
 
-async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: str) -> list[Path]:
+async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: str, concurrency: int = 4) -> list[Path]:
     import edge_tts
 
     safe_rate = normalize_rate(rate)
-    paths: list[Path] = []
-    for i, e in enumerate(entries):
-        pct = int(5 + ((i + 1) / max(1, len(entries))) * 38)
-        emit_progress(pct, f"Đang tạo giọng Edge-TTS câu {i + 1}/{len(entries)}...")
+    total = len(entries)
+    sem = asyncio.Semaphore(max(1, concurrency))
+    completed = 0
+
+    async def synth_one(i: int, e: SrtEntry) -> Path:
+        nonlocal completed
         mp3_path = tmp_dir / f"cue_{i:04d}.mp3"
-        text = e.text.replace("\n", " ").strip()
-        if not text:
-            text = "..."
+        text = e.text.replace("\n", " ").strip() or "..."
         last_err: Exception | None = None
-        for attempt in range(5):
-            try:
-                comm = edge_tts.Communicate(text, voice=voice, rate=safe_rate)
-                await comm.save(str(mp3_path))
-                if mp3_path.exists() and mp3_path.stat().st_size > 0:
-                    last_err = None
-                    break
-            except Exception as exc:
-                last_err = exc
-                await asyncio.sleep(1.2 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
-        paths.append(mp3_path)
-        if i + 1 < len(entries):
-            await asyncio.sleep(0.25)
-    return paths
+        async with sem:
+            for attempt in range(5):
+                try:
+                    comm = edge_tts.Communicate(text, voice=voice, rate=safe_rate)
+                    await comm.save(str(mp3_path))
+                    if mp3_path.exists() and mp3_path.stat().st_size > 0:
+                        last_err = None
+                        break
+                except Exception as exc:
+                    last_err = exc
+                    await asyncio.sleep(1.2 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        completed += 1
+        pct = int(5 + (completed / max(1, total)) * 38)
+        emit_progress(pct, f"Đang tạo giọng Edge-TTS {completed}/{total}...")
+        return mp3_path
+
+    return list(await asyncio.gather(*(synth_one(i, e) for i, e in enumerate(entries))))
 
 
 def wav_duration_ms(wav_path: Path) -> float:
@@ -83,7 +97,7 @@ def wav_duration_ms(wav_path: Path) -> float:
         return (wf.getnframes() / wf.getframerate()) * 1000.0
 
 
-def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: float) -> None:
+def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: float) -> float:
     raw_wav = wav_out.with_suffix(".raw.wav")
     ff = ffmpeg_exe()
     subprocess.run(
@@ -101,6 +115,7 @@ def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: flo
             check=True,
         )
         dur_ms = wav_duration_ms(raw_wav)
+    speed = 1.0
     if slot_ms > 150 and dur_ms > slot_ms:
         speed = min(max_speed, dur_ms / slot_ms)
         subprocess.run(
@@ -109,20 +124,23 @@ def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: flo
         )
     else:
         shutil.move(str(raw_wav), str(wav_out))
+    return speed
 
 
 def build_dub_track(entries: list[SrtEntry], mp3_paths: list[Path], total_dur_s: float, tmp_dir: Path, max_speed: float) -> Path:
     """Assemble all fitted Vietnamese voice clips onto one timeline WAV."""
+    total_dur_ms = int(total_dur_s * 1000)
     total_samples = max(int(math.ceil(total_dur_s * SAMPLE_RATE)), 1)
     buf = array.array("h", [0]) * total_samples
+    rushed_cues = 0
 
     for i, (e, mp3) in enumerate(zip(entries, mp3_paths)):
-        next_start = entries[i + 1].start_ms if i + 1 < len(entries) else int(total_dur_s * 1000)
-        orig_dur = max(200, e.end_ms - e.start_ms)
-        gap_limit = next_start - e.start_ms - 30
-        slot_ms = min(orig_dur + 250, gap_limit) if gap_limit > 250 else orig_dur
+        next_start = entries[i + 1].start_ms if i + 1 < len(entries) else total_dur_ms
+        slot_ms = compute_cue_slot_ms(entries, i, total_dur_ms)
         wav_path = tmp_dir / f"fit_{i:04d}.wav"
-        decode_and_fit(mp3, wav_path, slot_ms, max_speed)
+        used_speed = decode_and_fit(mp3, wav_path, slot_ms, max_speed)
+        if used_speed > 1.25:
+            rushed_cues += 1
 
         with wave.open(str(wav_path), "rb") as wf:
             frames = array.array("h")
@@ -143,6 +161,9 @@ def build_dub_track(entries: list[SrtEntry], mp3_paths: list[Path], total_dur_s:
             val = buf[pos] + sample
             buf[pos] = max(-32768, min(32767, val))
 
+    if rushed_cues:
+        print(f"Note: {rushed_cues}/{len(entries)} cue(s) required >1.25x speedup to fit slot.", flush=True)
+
     dub_wav = tmp_dir / "dub_track.wav"
     with wave.open(str(dub_wav), "wb") as wf:
         wf.setnchannels(1)
@@ -152,22 +173,15 @@ def build_dub_track(entries: list[SrtEntry], mp3_paths: list[Path], total_dur_s:
     return dub_wav
 
 
-def separate_bgm(video: Path, tmp_dir: Path) -> Path:
-    """Use demucs (two-stems=vocals) to extract clean background music + SFX."""
-    orig_wav = tmp_dir / "orig.wav"
-    subprocess.run(
-        [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ar", str(SAMPLE_RATE), "-ac", "2", str(orig_wav)],
-        check=True,
+def separate_bgm(video: Path, stems_dir: Path | None = None) -> Path:
+    """Extract clean background music + SFX using cached Demucs stems."""
+    _, bgm_wav = ensure_demucs_stems(
+        video,
+        cache_dir=stems_dir,
+        sample_rate=SAMPLE_RATE,
+        progress_cb=lambda msg: emit_progress(50, msg),
     )
-    demucs_out = tmp_dir / "demucs"
-    subprocess.run(
-        [sys.executable, "-m", "demucs", "--two-stems=vocals", "-o", str(demucs_out), str(orig_wav)],
-        check=True,
-    )
-    candidates = list(demucs_out.rglob("no_vocals.wav"))
-    if not candidates:
-        raise RuntimeError("demucs did not produce no_vocals.wav")
-    return candidates[0]
+    return bgm_wav
 
 
 def main() -> None:
@@ -179,13 +193,17 @@ def main() -> None:
     ap.add_argument("--voice", default="vi-VN-NamMinhNeural", help="edge-tts voice (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural)")
     ap.add_argument("--rate", default="+5%", help="edge-tts base speaking rate, e.g. +0%%, +10%%")
     ap.add_argument("--max-speed", type=float, default=1.6, help="Max auto-fit speedup per cue")
+    ap.add_argument("--tts-concurrency", type=int, default=4, help="Max parallel Edge-TTS requests")
     ap.add_argument("--separate-vocals", action="store_true", help="Strip original speech with demucs, preserving BGM/SFX")
+    ap.add_argument("--stems-dir", default=None, help="Shared Demucs cache directory (default: <video_dir>/stems)")
     ap.add_argument("--bgm-volume", type=float, default=0.35, help="Background volume when --separate-vocals is used")
     ap.add_argument("--with-sub", action="store_true", help="Also burn Vietnamese ASS subtitles")
     ap.add_argument("--mask-mode", default="none", choices=["none", "blur", "box", "blur_always", "box_always"])
     ap.add_argument("--mask-box", default=None, help="Normalized x,y,w,h to mask source hardsubs")
     ap.add_argument("--mask-always", action="store_true", help="Apply mask across the entire video instead of only during SRT cues")
+    ap.add_argument("--feather", type=int, default=-1, help="Blur edge feather radius in px (-1 = auto, 0 = sharp box)")
     ap.add_argument("--crf", type=int, default=20)
+    ap.add_argument("--encoder", default="auto", choices=["auto", "nvenc", "libx264"], help="Video encoder when --with-sub is set")
     args = ap.parse_args()
 
     try:
@@ -221,7 +239,7 @@ def main() -> None:
             tmp_dir = Path(tmp)
             emit_progress(4, f"Đang tạo giọng đọc {len(entries)} câu...")
             print(f"Synthesizing {len(entries)} cues with {args.voice}...", flush=True)
-            mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate))
+            mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate, concurrency=args.tts_concurrency))
             emit_progress(55 if args.audio_only else 45, "Đang ghép timeline giọng nói...")
             dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
 
@@ -245,8 +263,9 @@ def main() -> None:
             if not has_audio:
                 af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"
             elif args.separate_vocals:
-                emit_progress(50, "Đang tách nhạc nền bằng demucs...")
-                bgm = separate_bgm(video, tmp_dir)
+                emit_progress(50, "Đang chuẩn bị nhạc nền (Demucs cache)...")
+                stems_dir = Path(args.stems_dir) if args.stems_dir else None
+                bgm = separate_bgm(video, stems_dir)
                 cmd += ["-i", str(bgm)]
                 af = f"[2:a]volume={args.bgm_volume}[bgm];[1:a]pan=stereo|c0=c0|c1=c0[vox];[bgm][vox]amix=inputs=2:duration=first:normalize=0[aout]"
             else:
@@ -256,19 +275,39 @@ def main() -> None:
                     "[ducked][vox]amix=inputs=2:duration=first:normalize=0[aout]"
                 )
 
+            emit_progress(52, "Đang render video & trộn âm thanh...")
             if args.with_sub:
                 (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
-                vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass", entries=entries, mask_always=args.mask_always)
+                vf = build_video_filter(
+                    args.mask_mode,
+                    args.mask_box,
+                    width,
+                    height,
+                    "sub.ass",
+                    entries=entries,
+                    mask_always=args.mask_always,
+                    feather_px=args.feather,
+                    mask_dir=tmp_dir,
+                )
                 if "[v]" not in vf:
                     vf = f"[0:v]{vf}[v]"
                 fc = f"{vf};{af}"
-                cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p"]
+                cmd_prefix = [*cmd, "-filter_complex", fc, "-map", "[v]", "-map", "[aout]"]
+                run_video_render_with_fallback(
+                    cmd_prefix,
+                    tmp_out,
+                    dur_s,
+                    cwd=tmp_dir,
+                    pct_start=52,
+                    pct_end=99,
+                    label="Render Lồng Tiếng",
+                    crf=args.crf,
+                    encoder=args.encoder,
+                    tail_args=["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"],
+                )
             else:
-                cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy"]
-
-            cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(tmp_out)]
-            emit_progress(52, "Đang render video & trộn âm thanh...")
-            run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=52, pct_end=99, label="Render Lồng Tiếng")
+                cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(tmp_out)]
+                run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=52, pct_end=99, label="Render Lồng Tiếng")
             os.replace(str(tmp_out), str(out))
     finally:
         if tmp_out.exists():

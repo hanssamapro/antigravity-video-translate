@@ -10,12 +10,12 @@ from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-from common import SrtEntry, emit_progress, ffmpeg_exe, format_srt, probe_video
+from common import SrtEntry, emit_progress, ensure_demucs_stems, ffmpeg_exe, format_srt, probe_video
 
 
-def extract_wav(video: Path, wav: Path) -> None:
+def extract_wav(audio_src: Path, wav: Path) -> None:
     subprocess.run(
-        [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
+        [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(audio_src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
         check=True,
     )
 
@@ -50,6 +50,8 @@ def main() -> None:
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     ap.add_argument("--compute-type", default="auto", help="float16, int8, float32, or auto")
     ap.add_argument("--vad", action="store_true", help="Enable Silero VAD filter (may skip soft/BGM-mixed speech)")
+    ap.add_argument("--separate-vocals", action="store_true", help="Separate clean vocals with Demucs (cached for dub.py)")
+    ap.add_argument("--stems-dir", default=None, help="Shared Demucs cache directory (default: <video_dir>/stems)")
     args = ap.parse_args()
 
     try:
@@ -72,8 +74,18 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "audio_16k.wav"
+        audio_src = video
+        if args.separate_vocals:
+            emit_progress(12, "Đang tách vocal sạch BGM bằng Demucs...")
+            stems_dir = Path(args.stems_dir) if args.stems_dir else None
+            vocals_wav, _ = ensure_demucs_stems(
+                video,
+                cache_dir=stems_dir,
+                progress_cb=lambda msg: emit_progress(15, msg),
+            )
+            audio_src = vocals_wav
         emit_progress(18, "Đang tách âm thanh 16kHz...")
-        extract_wav(video, wav)
+        extract_wav(audio_src, wav)
         audio_arr = load_wav_float32(wav)
         emit_progress(25, "Đang nhận diện giọng nói...")
         transcribe_kwargs = {

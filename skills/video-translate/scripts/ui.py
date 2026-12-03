@@ -17,7 +17,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
-from common import SrtEntry, ffmpeg_exe, format_srt, parse_srt, probe_video
+from common import SrtEntry, cleanup_project_temp, ffmpeg_exe, format_srt, parse_srt, probe_video
 from translate_srt import check_gemini_keys, collect_gemini_keys, mask_key, parse_api_keys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -74,7 +74,7 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
     """Return candidate subtitle bands (r0, r1, x0, x1, total_toggles) in a bottom-crop grayscale frame."""
     row_spans: list[tuple[int, int, int, int]] = []
     gap_thr = max(6, scan_w // 36)
-    merge_thr = max(10, scan_w // 24)
+    merge_thr = max(10, scan_w // 26)
     min_span = max(12, scan_w // 22)
 
     for r in range(1, scan_h - 1):
@@ -84,7 +84,7 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
             v = frame[off + c]
             if v < 200:
                 continue
-            # Relative local contrast (works over dark boards, green grass, AND bright bellies with soft drop shadows)
+            # Relative local contrast (works over dark boards, green grass, AND bright backgrounds with soft drop shadows)
             min_nb = min(
                 frame[off + c - 2],
                 frame[off + c + 2],
@@ -122,7 +122,7 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
             span = hi - lo
             if not (min_span <= span <= int(scan_w * 0.85)):
                 continue
-            # Count horizontal bright<->dark glyph toggles across [lo..hi] to reject solid roofs/clouds
+            # Count horizontal bright<->dark glyph toggles across [lo..hi] to reject smooth fabrics/roofs/clouds
             toggles = 0
             prev_hi = frame[off + lo] >= 185
             for cc in range(lo + 1, hi + 1):
@@ -130,7 +130,7 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
                 if cur_hi != prev_hi:
                     toggles += 1
                     prev_hi = cur_hi
-            if toggles < 6:
+            if toggles < max(6, int(span * 0.14)):
                 continue
             c_norm = (lo + hi) / (2.0 * scan_w)
             r_score = span * (1.25 if abs(c_norm - 0.5) <= 0.22 else 0.7) + toggles * 2.0
@@ -155,36 +155,52 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
 
     # Convert tightly grouped single lines, then merge stacked 2-3 line wrapped subtitles
     single_lines: list[tuple[int, int, int, int, int]] = []
+    max_single_h = max(12, int(scan_h * 0.18))
     for band in bands:
         r0, r1 = band[0][0], band[-1][0]
         band_h = r1 - r0 + 1
-        if band_h < 3 or band_h > int(scan_h * 0.30):
+        if band_h < 3 or band_h > max_single_h:
             continue
         x0 = min(b[1] for b in band)
         x1 = max(b[2] for b in band)
-        single_lines.append((r0, r1, x0, x1, sum(b[3] for b in band)))
+        tot_tog = sum(b[3] for b in band)
+        if tot_tog / max(1, band_h * (x1 - x0)) < 0.06:
+            continue
+        single_lines.append((r0, r1, x0, x1, tot_tog))
 
     if not single_lines:
         return []
 
-    # Merge vertically adjacent subtitle lines that belong to the same wrapped caption block
-    multi_gap = max(8, int(scan_h * 0.12))
+    # Merge vertically adjacent subtitle lines that share center alignment (wrapped 2-3 line captions)
+    multi_gap = max(6, int(scan_h * 0.08))
     out: list[tuple[int, int, int, int, int]] = [single_lines[0]]
     for ln in single_lines[1:]:
         pr0, pr1, px0, px1, ptog = out[-1]
         r0, r1, x0, x1, tog = ln
         p_cx = (px0 + px1) / 2.0
         c_cx = (x0 + x1) / 2.0
-        horiz_aligned = abs(p_cx - c_cx) <= scan_w * 0.22 or (min(px1, x1) > max(px0, x0))
-        if (r0 - pr1) <= multi_gap and horiz_aligned and (r1 - pr0 + 1) <= int(scan_h * 0.48):
+        line_h = max(pr1 - pr0 + 1, r1 - r0 + 1)
+        overlap = max(0, min(px1, x1) - max(px0, x0))
+        min_w = max(1, min(px1 - px0, x1 - x0))
+        centered_pair = abs(p_cx - c_cx) <= scan_w * 0.14
+        left_aligned_pair = abs(px0 - x0) <= scan_w * 0.06 and overlap >= 0.35 * min_w
+        if (
+            (r0 - pr1) <= min(multi_gap, max(6, int(line_h * 1.15)))
+            and (centered_pair or left_aligned_pair)
+            and (r1 - pr0 + 1) <= int(scan_h * 0.42)
+        ):
             out[-1] = (pr0, r1, min(px0, x0), max(px1, x1), ptog + tog)
         else:
             out.append(ln)
-    return out
+
+    return [
+        b for b in out
+        if (b[4] / max(1, (b[1] - b[0] + 1) * (b[3] - b[2]))) >= 0.06
+    ]
 
 
 def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
-    """Find the longest subtitle frame and wrap it in a box with equal 4-side pixel padding."""
+    """Find the longest subtitle frame using temporal Y-band consensus and wrap it with equal 4-side padding."""
     width, height, dur_s, _ = probe_video(video)
     if dur_s <= 0:
         return {"time_s": 2.0, "box": "0.05,0.75,0.90,0.14", "duration_s": 0.0, "detected": False}
@@ -193,7 +209,7 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
     h_frac = 0.43
     scan_w = 480
     scan_h = max(32, int(round((height * h_frac / max(1, width)) * scan_w)) & ~1)
-    fps = max(0.25, min(1.5, 65.0 / max(1.0, dur_s)))
+    fps = max(0.35, min(1.5, 65.0 / max(1.0, dur_s)))
 
     vf = (
         f"fps={fps:.4f},"
@@ -221,56 +237,103 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
     max_cue_len = max((w[2] for w in srt_windows), default=0)
 
     def band_score(r0: int, r1: int, x0: int, x1: int, sw: int, sh: int, toggles: int, srt_bonus: float = 1.0) -> float:
-        w_span = x1 - x0
-        h_span = (r1 - r0 + 1) * (sw / max(1.0, width)) * (height * h_frac / max(1.0, sh))
+        w_span = (x1 - x0) / max(1.0, sw)
+        h_span = ((r1 - r0 + 1) / max(1.0, sh)) * h_frac * (height / max(1.0, width))
         center_x = (x0 + x1) / (2.0 * sw)
         center_y = y_frac + ((r0 + r1) / (2.0 * sh)) * h_frac
-        center_bonus = 1.20 if 0.30 <= center_x <= 0.70 else 0.70
-        y_bonus = 1.20 if center_y >= 0.75 else 0.75
-        # Score accounts for both horizontal width and vertical height (wrapped 2-line subs)
-        return (w_span + h_span * 1.45) * center_bonus * y_bonus * srt_bonus + min(15.0, toggles * 0.1)
+        center_bonus = 1.30 if 0.34 <= center_x <= 0.66 else (0.95 if 0.25 <= center_x <= 0.75 else 0.55)
+        y_bonus = 1.25 if 0.66 <= center_y <= 0.93 else 0.70
+        density = toggles / max(1, (r1 - r0 + 1) * (x1 - x0))
+        density_bonus = min(1.35, max(0.65, 0.75 + density * 1.5))
+        return (w_span + h_span * 1.45) * center_bonus * y_bonus * srt_bonus * density_bonus * 100.0 + min(20.0, toggles * 0.03)
 
-    best_score = -1.0
-    best_t = min(2.0, dur_s * 0.5)
-    widest_score = -1.0
-    widest_t = best_t
-    tallest_score = -1.0
-    tallest_t = best_t
-    best_norm_glyphs: tuple[float, float, float, float] | None = None
-
+    # Pass 1: collect all candidate subtitle detections across sampled frames
+    p1_dets: list[dict] = []
     for fi in range(n_frames):
         t_s = (fi + 0.5) / fps
         if t_s > dur_s:
             break
         frame = raw[fi * frame_bytes : (fi + 1) * frame_bytes]
+        srt_bonus = 1.0
+        if max_cue_len > 0:
+            for st_s, en_s, clen in srt_windows:
+                if st_s <= t_s <= en_s:
+                    srt_bonus = 1.0 + 0.35 * (clen / max_cue_len)
+                    break
+        clamped_t = round(min(max(0.0, t_s), max(0.0, dur_s - 0.1)), 2)
         for r0, r1, x0, x1, total_toggles in _measure_sub_band_in_frame(frame, scan_w, scan_h):
-            srt_bonus = 1.0
-            if max_cue_len > 0:
-                for st_s, en_s, clen in srt_windows:
-                    if st_s <= t_s <= en_s:
-                        srt_bonus = 1.0 + 0.35 * (clen / max_cue_len)
-                        break
-            score = band_score(r0, r1, x0, x1, scan_w, scan_h, total_toggles, srt_bonus)
-            clamped_t = round(min(max(0.0, t_s), max(0.0, dur_s - 0.1)), 2)
-            w_metric = (x1 - x0) * (1.20 if 0.30 <= ((x0 + x1) / (2.0 * scan_w)) <= 0.70 else 0.70)
-            h_metric = (r1 - r0 + 1) * (1.20 if 0.30 <= ((x0 + x1) / (2.0 * scan_w)) <= 0.70 else 0.70) + (x1 - x0) * 0.25
-            if w_metric > widest_score:
-                widest_score = w_metric
-                widest_t = clamped_t
-            if h_metric > tallest_score:
-                tallest_score = h_metric
-                tallest_t = clamped_t
-            if score > best_score:
-                best_score = score
-                best_t = clamped_t
-                best_norm_glyphs = (
-                    x0 / scan_w,
-                    y_frac + (r0 / scan_h) * h_frac,
-                    x1 / scan_w,
-                    y_frac + ((r1 + 1) / scan_h) * h_frac,
-                )
+            nx0, nx1 = x0 / scan_w, x1 / scan_w
+            ny0 = y_frac + (r0 / scan_h) * h_frac
+            ny1 = y_frac + ((r1 + 1) / scan_h) * h_frac
+            cx = (nx0 + nx1) / 2.0
+            cy = (ny0 + ny1) / 2.0
+            sc = band_score(r0, r1, x0, x1, scan_w, scan_h, total_toggles, srt_bonus)
+            p1_dets.append({
+                "t": clamped_t,
+                "fi": fi,
+                "nx0": nx0,
+                "ny0": ny0,
+                "nx1": nx1,
+                "ny1": ny1,
+                "cx": cx,
+                "cy": cy,
+                "w": nx1 - nx0,
+                "h": ny1 - ny0,
+                "tog": total_toggles,
+                "score": sc,
+            })
 
-    if best_score < 0 and srt_windows:
+    # Cluster detections by vertical position (cy) so persistent subtitles beat transient clothing/background hits
+    target_cy: float | None = None
+    if p1_dets:
+        clusters: list[dict] = []
+        for d in sorted(p1_dets, key=lambda it: it["cy"]):
+            placed = False
+            for cl in clusters:
+                if abs(d["cy"] - cl["mean_cy"]) <= 0.055:
+                    cl["items"].append(d)
+                    cl["frames"].add(d["fi"])
+                    n = len(cl["items"])
+                    cl["mean_cy"] = sum(it["cy"] for it in cl["items"]) / n
+                    placed = True
+                    break
+            if not placed:
+                clusters.append({"mean_cy": d["cy"], "items": [d], "frames": {d["fi"]}})
+
+        best_cl_score = -1.0
+        for cl in clusters:
+            items = cl["items"]
+            n_frames_cl = len(cl["frames"])
+            centered_frames = len({it["fi"] for it in items if 0.34 <= it["cx"] <= 0.66})
+            avg_tog = sum(it["tog"] for it in items) / len(items)
+            cy_m = cl["mean_cy"]
+            y_prior = 1.35 if 0.66 <= cy_m <= 0.93 else (0.85 if cy_m < 0.66 else 0.70)
+            cl_score = (n_frames_cl + 0.6 * centered_frames) * y_prior * (max(1.0, avg_tog) ** 0.35)
+            if cl_score > best_cl_score:
+                best_cl_score = cl_score
+                target_cy = cy_m
+
+    in_band_dets = [
+        d for d in p1_dets
+        if target_cy is None or abs(d["cy"] - target_cy) <= 0.085
+    ]
+
+    best_score = -1.0
+    best_t = min(2.0, dur_s * 0.5)
+    widest_t = best_t
+    tallest_t = best_t
+    best_norm_glyphs: tuple[float, float, float, float] | None = None
+
+    if in_band_dets:
+        best_det = max(in_band_dets, key=lambda d: d["score"])
+        widest_det = max(in_band_dets, key=lambda d: d["w"] * (1.25 if 0.34 <= d["cx"] <= 0.66 else 0.70))
+        tallest_det = max(in_band_dets, key=lambda d: d["h"] * (1.25 if 0.34 <= d["cx"] <= 0.66 else 0.70) + d["w"] * 0.25)
+        best_score = best_det["score"]
+        best_t = best_det["t"]
+        widest_t = widest_det["t"]
+        tallest_t = tallest_det["t"]
+        best_norm_glyphs = (best_det["nx0"], best_det["ny0"], best_det["nx1"], best_det["ny1"])
+    elif srt_windows:
         longest_cue = max(srt_windows, key=lambda w: w[2])
         best_t = round((longest_cue[0] + longest_cue[1]) / 2.0, 2)
 
@@ -300,11 +363,26 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
         if len(raw2) < hi_w * hi_h:
             continue
         bands2 = _measure_sub_band_in_frame(raw2[: hi_w * hi_h], hi_w, hi_h)
+        if target_cy is not None:
+            in_band2 = [
+                b for b in bands2
+                if abs((y_frac + ((b[0] + b[1]) / (2.0 * hi_h)) * h_frac) - target_cy) <= 0.085
+            ]
+            if in_band2:
+                bands2 = in_band2
+            else:
+                continue
         if not bands2:
             continue
-        cand = max(bands2, key=lambda b: band_score(b[0], b[1], b[2], b[3], hi_w, hi_h, b[4]))
+        srt_bonus_p2 = 1.0
+        if max_cue_len > 0:
+            for st_s, en_s, clen in srt_windows:
+                if st_s <= pt <= en_s:
+                    srt_bonus_p2 = 1.0 + 0.35 * (clen / max_cue_len)
+                    break
+        cand = max(bands2, key=lambda b: band_score(b[0], b[1], b[2], b[3], hi_w, hi_h, b[4], srt_bonus_p2))
         r0, r1, x0, x1, tog2 = cand
-        c_score = band_score(r0, r1, x0, x1, hi_w, hi_h, tog2)
+        c_score = band_score(r0, r1, x0, x1, hi_w, hi_h, tog2, srt_bonus_p2)
         gbox = (x0 / hi_w, y_frac + (r0 / hi_h) * h_frac, x1 / hi_w, y_frac + ((r1 + 1) / hi_h) * h_frac)
         p2_boxes.append((c_score, gbox))
         if c_score > best_p2_score:
@@ -317,7 +395,7 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
     if best_norm_glyphs is not None and len(p2_boxes) > 1:
         bx0, by0, bx1, by1 = best_norm_glyphs
         for sc, (gx0, gy0, gx1, gy1) in p2_boxes:
-            if sc >= best_p2_score * 0.72 and gy1 >= by0 - 0.12 and gy0 <= by1 + 0.06:
+            if sc >= best_p2_score * 0.65 and gy1 >= by0 - 0.12 and gy0 <= by1 + 0.06:
                 bx0 = min(bx0, gx0)
                 by0 = min(by0, gy0)
                 bx1 = max(bx1, gx1)
@@ -659,6 +737,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label style="flex:1;min-width:180px;">Video
           <select id="projectSelect" onchange="switchProject()"></select>
         </label>
+        <button class="secondary" data-job-btn="1" type="button" onclick="cleanupProject()" title="Xóa cache Demucs và file tạm, giữ lại SRT, video nguồn và thành phẩm cuối">Dọn tạm</button>
         <button class="danger" type="button" onclick="deleteCurrentProject()">Xóa</button>
       </div>
 
@@ -687,13 +766,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label>Giây mẫu
           <input type="number" id="frameTime" value="2.0" step="0.1" min="0" />
         </label>
-        <label>Kiểu che
-          <select id="maskMode">
+        <label>Kiểu che vùng chọn
+          <select id="maskMode" title="Chỉ che trong khung tọa độ đã khoanh">
             <option value="none">Không che</option>
-            <option value="blur" selected>Làm mờ theo sub (Blur)</option>
-            <option value="blur_always">Làm mờ toàn video (Blur)</option>
-            <option value="box">Hộp tối theo sub (Box)</option>
-            <option value="box_always">Hộp tối toàn video (Box)</option>
+            <option value="blur" selected>Làm mờ vùng chọn · Theo timeline sub</option>
+            <option value="blur_always">Làm mờ vùng chọn · Cố định cả video (All-time)</option>
+            <option value="box">Hộp tối vùng chọn · Theo timeline sub</option>
+            <option value="box_always">Hộp tối vùng chọn · Cố định cả video (All-time)</option>
           </select>
         </label>
         <label>Tọa độ (x, y, w, h)
@@ -737,6 +816,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </select>
           </label>
           <button data-job-btn="1" onclick="runTranscribe()">Tách thoại</button>
+        </div>
+        <div class="row" style="margin-bottom:6px;">
+          <label class="inline-check" title="Chạy Demucs 1 lần, dùng chung vocal sạch cho Whisper và nhạc nền cho Lồng tiếng"><input type="checkbox" id="sepVocalsTranscribe" onchange="syncSepVocals(this.checked)" /> Lọc nhạc nền trước khi tách thoại (Demucs cache)</label>
         </div>
         <div id="stepBox-transcribe" class="step-monitor">
           <div class="step-monitor-head">
@@ -863,7 +945,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
         </div>
         <div class="row">
-          <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" /> Tách nhạc nền</label>
+          <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" onchange="syncSepVocals(this.checked)" /> Tách nhạc nền</label>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
         </div>
         <div class="form-3">
@@ -1112,6 +1194,22 @@ async function switchProject() {
   }
 }
 
+async function cleanupProject() {
+  if (!activeProject) return;
+  const preview = await postJson('/api/cleanup', { dry_run: true });
+  if (!preview || !preview.ok) return;
+  if (!preview.removed_files) {
+    alert('Không có file tạm hay cache nào cần dọn.');
+    return;
+  }
+  const ok = confirm('Dọn ' + preview.removed_files + ' file tạm (' + preview.freed_mb + ' MB)?\n(Giữ nguyên video nguồn, source.srt, vi.srt và file xuất cuối)');
+  if (!ok) return;
+  const res = await postJson('/api/cleanup', { dry_run: false });
+  if (res && res.ok) {
+    alert('Đã dọn ' + res.removed_files + ' file tạm (' + res.freed_mb + ' MB).');
+  }
+}
+
 async function deleteCurrentProject() {
   const slug = document.getElementById('projectSelect').value;
   if (!slug) return;
@@ -1172,11 +1270,19 @@ async function postJson(url, body) {
   return data;
 }
 
+function syncSepVocals(val) {
+  const a = document.getElementById('sepVocals');
+  const b = document.getElementById('sepVocalsTranscribe');
+  if (a) a.checked = !!val;
+  if (b) b.checked = !!val;
+}
+
 function runTranscribe() {
   postJson('/api/transcribe', {
     lang: document.getElementById('srcLang').value,
     model: document.getElementById('whisperModel').value,
-    device: document.getElementById('device').value
+    device: document.getElementById('device').value,
+    separateVocals: document.getElementById('sepVocals').checked
   });
 }
 
@@ -1254,7 +1360,8 @@ function runTranslate() {
     genre: document.getElementById('trGenre').value,
     customPrompt: document.getElementById('customPrompt').value.trim(),
     apiKey: document.getElementById('geminiKey').value.trim(),
-    src: document.getElementById('srcLang').value || 'auto'
+    src: document.getElementById('srcLang').value || 'auto',
+    rate: document.getElementById('voiceRate').value
   });
 }
 
@@ -1531,9 +1638,14 @@ try {
   if (savedMode && Array.from(document.getElementById('runAllMode').options).some(o => o.value === savedMode)) {
     document.getElementById('runAllMode').value = savedMode;
   }
+  const savedMaskMode = localStorage.getItem('vt_mask_mode');
+  if (savedMaskMode && Array.from(document.getElementById('maskMode').options).some(o => o.value === savedMaskMode)) {
+    document.getElementById('maskMode').value = savedMaskMode;
+  }
   document.getElementById('trGenre').addEventListener('change', e => localStorage.setItem('vt_tr_genre', e.target.value));
   document.getElementById('customPrompt').addEventListener('input', e => localStorage.setItem('vt_custom_prompt', e.target.value));
   document.getElementById('runAllMode').addEventListener('change', e => localStorage.setItem('vt_run_all_mode', e.target.value));
+  document.getElementById('maskMode').addEventListener('change', e => localStorage.setItem('vt_mask_mode', e.target.value));
 } catch {}
 toggleTranslateFields();
 </script>
@@ -1970,6 +2082,8 @@ def make_handler(workdir: Path):
                 lang = (cfg.get("lang") if "lang" in cfg else cfg.get("src")) or ""
                 if lang:
                     t_cmd += ["--lang", lang]
+                if cfg.get("separateVocals"):
+                    t_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
                 return {"step_key": "transcribe", "job_name": "Tách thoại (Whisper)", "cmd": t_cmd}
 
             def build_translate_step(cfg: dict, proj_dir: Path, skip_src_check: bool = False) -> tuple[bool, str, dict | None]:
@@ -1997,6 +2111,9 @@ def make_handler(workdir: Path):
                     tr_cmd += ["--custom-prompt", custom_prompt]
                 if cfg.get("src"):
                     tr_cmd += ["--src", "zh-CN" if cfg["src"] == "zh" else cfg["src"]]
+                rate_str = str(cfg.get("rate") or "").strip().rstrip("%")
+                if rate_str and re.fullmatch(r"[+-]?\d+", rate_str):
+                    tr_cmd += ["--base-rate-pct", rate_str]
                 extra_env: dict[str, str] = {}
                 if backend == "gemini":
                     keys = resolve_gemini_keys(cfg.get("apiKey") or "")
@@ -2035,12 +2152,27 @@ def make_handler(workdir: Path):
                 out_file = proj_dir / "dubbed.mp4"
                 e_cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
                 if cfg.get("separateVocals"):
-                    e_cmd += ["--separate-vocals"]
+                    e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
                 if cfg.get("withSub"):
                     e_cmd += ["--with-sub", "--mask-mode", cfg.get("maskMode", "none")]
                     if cfg.get("maskBox"):
                         e_cmd += ["--mask-box", cfg["maskBox"]]
                 return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
+
+            if parsed.path == "/api/cleanup":
+                with STATE_LOCK:
+                    if JOB_STATE["running"]:
+                        self._send_json({"error": "Đang có tác vụ chạy, vui lòng đợi hoàn tất rồi mới dọn tạm."}, status=409)
+                        return
+                src_vid = find_project_video(pdir)
+                stats = cleanup_project_temp(
+                    pdir,
+                    ui_temp_dir=temp_dir,
+                    dry_run=bool(body.get("dry_run")),
+                    protected_paths=[src_vid] if src_vid else None,
+                )
+                self._send_json({"ok": True, **stats})
+                return
 
             vid = find_project_video(pdir)
             if parsed.path == "/api/detect_longest_sub":

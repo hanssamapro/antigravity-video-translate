@@ -9,6 +9,7 @@ Backends:
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -18,7 +19,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from common import SrtEntry, emit_progress, format_srt, parse_srt
+from common import SrtEntry, compute_cue_slot_ms, emit_progress, format_srt, parse_srt
 
 
 def mask_key(key: str) -> str:
@@ -232,7 +233,89 @@ def _extract_json_mapping(raw: str) -> dict:
     txt = raw.strip()
     if txt.startswith("```"):
         txt = txt.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return json.loads(txt)
+    try:
+        obj = json.loads(txt)
+    except json.JSONDecodeError:
+        lbrace = txt.find("{")
+        rbrace = txt.rfind("}")
+        if lbrace != -1 and rbrace > lbrace:
+            obj = json.loads(txt[lbrace : rbrace + 1])
+        else:
+            raise
+    if not isinstance(obj, dict):
+        raise ValueError("Expected JSON object mapping")
+    return obj
+
+
+def build_script_outline(entries: list[SrtEntry], max_lines: int = 600) -> str:
+    """Build a representative full-script outline covering opening, middle, and ending."""
+    if len(entries) <= max_lines:
+        return "\n".join(f"[{e.index}] {e.text}" for e in entries)
+    head_n = max_lines // 3
+    tail_n = max_lines // 3
+    mid_n = max_lines - head_n - tail_n
+    head = entries[:head_n]
+    tail = entries[-tail_n:]
+    mid_pool = entries[head_n : len(entries) - tail_n]
+    step = max(1.0, len(mid_pool) / max(1, mid_n))
+    mid = [mid_pool[int(k * step)] for k in range(mid_n) if int(k * step) < len(mid_pool)]
+    lines = [f"[{e.index}] {e.text}" for e in head]
+    lines.append("... (phần giữa lược trích) ...")
+    lines.extend(f"[{e.index}] {e.text}" for e in mid)
+    lines.append("... (phần cuối) ...")
+    lines.extend(f"[{e.index}] {e.text}" for e in tail)
+    return "\n".join(lines)
+
+
+def build_local_context(entries: list[SrtEntry], start_idx: int, end_idx: int, radius: int = 30) -> str:
+    """Return raw lines immediately surrounding `[start_idx, end_idx)` for local dialogue continuity."""
+    lo = max(0, start_idx - radius)
+    hi = min(len(entries), end_idx + radius)
+    return "\n".join(f"[{e.index}] {e.text}" for e in entries[lo:hi])
+
+
+def format_translation_bible(bible: dict) -> str:
+    """Format extracted glossary & pronoun lock into a concise pinned instruction block."""
+    if not isinstance(bible, dict) or not bible:
+        return ""
+    parts: list[str] = ["BẢNG KHÓA NHẤT QUÁN TOÀN PHIM (BẮT BUỘC TUÂN THỦ GIỮA CÁC CỤM):"]
+    if bible.get("genre_tone"):
+        parts.append(f"- Thể loại & giọng điệu chung: {bible['genre_tone']}")
+    pronouns = bible.get("pronoun_map")
+    if isinstance(pronouns, list) and pronouns:
+        parts.append("- Xưng hô cố định:\n  + " + "\n  + ".join(str(p) for p in pronouns[:20]))
+    elif isinstance(pronouns, dict) and pronouns:
+        parts.append("- Xưng hô cố định:\n  + " + "\n  + ".join(f"{k}: {v}" for k, v in list(pronouns.items())[:20]))
+    glossary = bible.get("glossary")
+    if isinstance(glossary, dict) and glossary:
+        items = ", ".join(f'"{k}" -> "{v}"' for k, v in list(glossary.items())[:40])
+        parts.append(f"- Thuật ngữ / tên riêng / tiếng lóng cố định: {items}")
+    rules = bible.get("style_rules")
+    if isinstance(rules, list) and rules:
+        parts.append("- Quy tắc văn phong xuyên suốt: " + "; ".join(str(r) for r in rules[:8]))
+    return "\n".join(parts) if len(parts) > 1 else ""
+
+
+def count_vi_words(text: str) -> int:
+    """Count spoken Vietnamese word/syllable tokens."""
+    return len(re.findall(r"[^\W_]+", text or "", flags=re.UNICODE))
+
+
+def estimate_vi_speech_ms(text: str, base_rate_pct: int = 5) -> float:
+    """Estimate natural Vietnamese TTS duration (ms) for a cue."""
+    words = count_vi_words(text)
+    if words == 0:
+        return 0.0
+    pauses = text.count(",") * 70 + sum(text.count(ch) for ch in (".", "!", "?", ";", ":")) * 130
+    rate_scale = max(0.5, 1.0 + base_rate_pct / 100.0)
+    return (words * (263.0 / rate_scale)) + pauses
+
+
+def max_vi_words_for_slot(slot_ms: float, max_speed_ratio: float = 1.25, base_rate_pct: int = 5) -> int:
+    """Compute recommended max Vietnamese words to fit `slot_ms` within `max_speed_ratio`."""
+    rate_scale = max(0.5, 1.0 + base_rate_pct / 100.0)
+    budget_s = max(0.25, slot_ms / 1000.0)
+    return max(2, int(math.floor(budget_s * 3.8 * rate_scale * max_speed_ratio)))
 
 
 def build_translation_instructions(genre: str, custom_prompt: str | None = None) -> str:
@@ -268,7 +351,10 @@ def translate_gemini(
     api_key: str | None = None,
     env_file: str | None = None,
     custom_prompt: str | None = None,
-    batch_size: int = 60,
+    batch_size: int = 0,
+    duration_rewrite: bool = True,
+    max_speed_ratio: float = 1.25,
+    base_rate_pct: int = 5,
 ) -> list[SrtEntry]:
     keys = collect_gemini_keys(api_key, env_file)
     if not keys:
@@ -277,6 +363,10 @@ def translate_gemini(
     print(f"Loaded {len(keys)} Gemini API key(s) for failover pool.", flush=True)
     chosen_model = (model or "gemini-3.5-flash-lite").strip()
     fallback_model = "gemini-3.5-flash-lite"
+
+    # Auto batch sizing: keep short/medium SRTs (<= 180 cues) in a single call for 100% consistency,
+    # and chunk longer SRTs at 120 cues with a pinned Global Translation Bible.
+    eff_batch_size = batch_size if batch_size and batch_size > 0 else (len(entries) if len(entries) <= 180 else 120)
 
     def build_url(m: str, key: str) -> str:
         return f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(m)}:generateContent?key={urllib.parse.quote(key)}"
@@ -292,46 +382,25 @@ def translate_gemini(
             data = json.loads(resp.read().decode("utf-8"))
         return data["candidates"][0]["content"]["parts"][0]["text"]
 
-    system_instruction = build_translation_instructions(genre, custom_prompt)
-    # Full script outline (up to 160 lines) gives Gemini complete context from line 1
-    full_outline = "\n".join(f"[{e.index}] {e.text}" for e in entries[:160])
-
-    out: list[SrtEntry] = []
-    prev_context: list[dict[str, str]] = []
+    base_instruction = build_translation_instructions(genre, custom_prompt)
     dead_keys: set[str] = set()
     key_idx = 0
     active_model = chosen_model
 
-    for i in range(0, len(entries), batch_size):
-        chunk = entries[i : i + batch_size]
-        pct = int(10 + (i / max(1, len(entries))) * 80)
-        emit_progress(pct, f"Đang dịch Gemini cụm {i + 1}–{min(len(entries), i + len(chunk))}/{len(entries)}...")
-        items = {
-            str(e.index): {
-                "sec": round(max(0.4, (e.end_ms - e.start_ms) / 1000.0), 2),
-                "text": e.text,
-            }
-            for e in chunk
-        }
-        prompt_parts = [
-            "Toàn bộ nội dung SRT gốc (đọc trước để nắm đúng bối cảnh, chủ đề & xưng hô):\n" + full_outline
-        ]
-        if prev_context:
-            prompt_parts.append("Bản dịch các câu ngay trước đó (để giữ đúng mạch xưng hô):\n" + json.dumps(prev_context, ensure_ascii=False))
-        prompt_parts.append("Dịch các câu thoại sau sang tiếng Việt:\n" + json.dumps(items, ensure_ascii=False))
-
+    def call_gemini_json(sys_inst: str, prompt_text: str, pct: int, temperature: float = 0.25) -> dict:
+        nonlocal key_idx, active_model
         req_body = json.dumps({
-            "systemInstruction": {"parts": [{"text": system_instruction}]},
-            "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
+            "systemInstruction": {"parts": [{"text": sys_inst}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
             "generationConfig": {
-                "temperature": 0.25,
+                "temperature": temperature,
                 "responseMimeType": "application/json",
             },
         }).encode("utf-8")
 
         raw_resp = ""
         last_err = ""
-        max_rounds = 2
+        max_rounds = 3
         succeeded = False
 
         for round_no in range(max_rounds):
@@ -339,7 +408,6 @@ def translate_gemini(
             if not live_keys:
                 break
             for _ in range(len(live_keys)):
-                # Advance to next non-dead key
                 while keys[key_idx % len(keys)] in dead_keys:
                     key_idx = (key_idx + 1) % len(keys)
                 cur_key = keys[key_idx % len(keys)]
@@ -377,7 +445,8 @@ def translate_gemini(
             if succeeded:
                 break
             if round_no + 1 < max_rounds and any(k not in dead_keys for k in keys):
-                if active_model != fallback_model:
+                # Keep the same model across rounds first so tone doesn't shift mid-video on transient 429s
+                if round_no + 1 == max_rounds - 1 and active_model != fallback_model:
                     print(f"Model '{active_model}' quá tải/hết quota trên toàn bộ key -> chuyển sang '{fallback_model}'...", flush=True)
                     active_model = fallback_model
                 emit_progress(pct, "Các key tạm nghẽn, đang chờ 3s rồi thử lại...")
@@ -386,14 +455,190 @@ def translate_gemini(
         if not succeeded:
             sys.exit(f"Tất cả Gemini API key đều thất bại/nghẽn. Chi tiết cuối: {last_err}")
 
-        mapping = _extract_json_mapping(raw_resp)
+        return _extract_json_mapping(raw_resp)
+
+    # When splitting into multiple batches, extract a Global Translation Bible first so pronouns/terms stay locked
+    bible_block = ""
+    if len(entries) > eff_batch_size:
+        emit_progress(6, f"Sub dài ({len(entries)} câu): đang phân tích toàn bộ để khóa xưng hô & thuật ngữ...")
+        bible_sys = (
+            "Bạn là đạo diễn lồng tiếng Việt. Hãy đọc kịch bản SRT bên dưới và lập BẢNG KHÓA NHẤT QUÁN "
+            "để chia nhiều phần dịch không bị lệch xưng hô hay đổi thuật ngữ.\n"
+            "Trả về DUY NHẤT một JSON object với các key:\n"
+            '- "genre_tone": chuỗi ngắn mô tả thể loại và giọng điệu\n'
+            '- "pronoun_map": danh sách cặp xưng hô cố định (vd: "Nam chính <-> Nữ chính: anh - em")\n'
+            '- "glossary": object map các từ/tên riêng/tiếng lóng lặp lại sang bản dịch tiếng Việt cố định\n'
+            '- "style_rules": danh sách 2-4 quy tắc ngắn cần giữ xuyên suốt'
+        )
+        if custom_prompt and custom_prompt.strip():
+            bible_sys += f"\nYêu cầu riêng của người dùng (ưu tiên tuyệt đối): {custom_prompt.strip()}"
+        try:
+            bible_json = call_gemini_json(
+                bible_sys,
+                "Phân tích kịch bản sau để tạo bảng khóa nhất quán:\n" + build_script_outline(entries, max_lines=600),
+                pct=6,
+                temperature=0.15,
+            )
+            bible_block = format_translation_bible(bible_json)
+            if bible_block:
+                print(f"Locked Global Translation Bible across {len(entries)} cues.", flush=True)
+        except Exception as exc:
+            print(f"Global Bible extraction skipped ({exc}); continuing with sliding context.", flush=True)
+
+    system_instruction = f"{base_instruction}\n\n{bible_block}" if bible_block else base_instruction
+
+    def build_items_payload(chunk_entries: list[SrtEntry], start_idx: int) -> dict:
+        items = {}
+        for offset, e in enumerate(chunk_entries):
+            slot_ms = compute_cue_slot_ms(entries, start_idx + offset)
+            items[str(e.index)] = {
+                "sec": round(max(0.4, slot_ms / 1000.0), 2),
+                "max_words": max_vi_words_for_slot(slot_ms, max_speed_ratio=max_speed_ratio, base_rate_pct=base_rate_pct),
+                "text": e.text,
+            }
+        return items
+
+    def translate_chunk_with_recovery(
+        chunk_entries: list[SrtEntry],
+        start_idx: int,
+        prev_ctx: list[dict[str, str]],
+        pct: int,
+    ) -> list[SrtEntry]:
+        local_ctx = build_local_context(entries, start_idx, start_idx + len(chunk_entries), radius=30)
+        items = build_items_payload(chunk_entries, start_idx)
+        prompt_parts = [
+            "Ngữ cảnh hội thoại quanh đoạn đang dịch (để nắm đúng mạch truyện & xưng hô):\n" + local_ctx
+        ]
+        if prev_ctx:
+            prompt_parts.append(
+                "Bản dịch 12 câu ngay trước đó (BẮT BUỘC nối đúng xưng hô và văn phong):\n"
+                + json.dumps(prev_ctx[-12:], ensure_ascii=False)
+            )
+        prompt_parts.append(
+            "Dịch các câu thoại sau sang tiếng Việt (giữ số tiếng <= max_words để khớp slot sec):\n"
+            + json.dumps(items, ensure_ascii=False)
+        )
+
+        mapping: dict | None = None
+        try:
+            mapping = call_gemini_json(system_instruction, "\n\n".join(prompt_parts), pct=pct, temperature=0.25)
+        except Exception as exc:
+            if len(chunk_entries) > 20:
+                print(f"Chunk [{start_idx + 1}..{start_idx + len(chunk_entries)}] JSON/output error ({exc}); splitting in half...", flush=True)
+                mid = len(chunk_entries) // 2
+                left = translate_chunk_with_recovery(chunk_entries[:mid], start_idx, prev_ctx, pct)
+                next_ctx = prev_ctx + [{"src": c.text, "vi": v.text} for c, v in zip(chunk_entries[:mid][-12:], left[-12:])]
+                right = translate_chunk_with_recovery(chunk_entries[mid:], start_idx + mid, next_ctx[-12:], pct)
+                return left + right
+            raise
+
+        missing = [
+            (offset, e)
+            for offset, e in enumerate(chunk_entries)
+            if str(e.index) not in mapping or not str(mapping.get(str(e.index), "")).strip()
+        ]
+        if missing and len(missing) > max(3, len(chunk_entries) // 5) and len(chunk_entries) > 20:
+            print(f"Chunk missed {len(missing)}/{len(chunk_entries)} keys; splitting in half...", flush=True)
+            mid = len(chunk_entries) // 2
+            left = translate_chunk_with_recovery(chunk_entries[:mid], start_idx, prev_ctx, pct)
+            next_ctx = prev_ctx + [{"src": c.text, "vi": v.text} for c, v in zip(chunk_entries[:mid][-12:], left[-12:])]
+            right = translate_chunk_with_recovery(chunk_entries[mid:], start_idx + mid, next_ctx[-12:], pct)
+            return left + right
+
+        if missing:
+            miss_items = {}
+            for offset, e in missing:
+                slot_ms = compute_cue_slot_ms(entries, start_idx + offset)
+                miss_items[str(e.index)] = {
+                    "sec": round(max(0.4, slot_ms / 1000.0), 2),
+                    "max_words": max_vi_words_for_slot(slot_ms, max_speed_ratio=max_speed_ratio, base_rate_pct=base_rate_pct),
+                    "text": e.text,
+                }
+            try:
+                miss_prompt = (
+                    "Ngữ cảnh quanh đoạn bị sót:\n" + local_ctx + "\n\n"
+                    "Bổ sung dịch nốt các key còn thiếu sang tiếng Việt:\n"
+                    + json.dumps(miss_items, ensure_ascii=False)
+                )
+                extra_map = call_gemini_json(system_instruction, miss_prompt, pct=pct, temperature=0.25)
+                if isinstance(extra_map, dict):
+                    mapping.update(extra_map)
+            except Exception as exc:
+                print(f"Missing-key recovery warning: {exc}", flush=True)
+
         chunk_out: list[SrtEntry] = []
-        for e in chunk:
-            vi = str(mapping.get(str(e.index), e.text)).strip()
-            entry = SrtEntry(e.index, e.start_ms, e.end_ms, vi)
-            out.append(entry)
-            chunk_out.append(entry)
-        prev_context = [{"src": c.text, "vi": v.text} for c, v in zip(chunk[-5:], chunk_out[-5:])]
+        for e in chunk_entries:
+            vi = str(mapping.get(str(e.index), "")).strip() or e.text
+            chunk_out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi))
+        return chunk_out
+
+    out: list[SrtEntry] = []
+    prev_context: list[dict[str, str]] = []
+
+    for i in range(0, len(entries), eff_batch_size):
+        chunk = entries[i : i + eff_batch_size]
+        pct = int(10 + (i / max(1, len(entries))) * 76)
+        emit_progress(pct, f"Đang dịch Gemini cụm {i + 1}–{min(len(entries), i + len(chunk))}/{len(entries)}...")
+        chunk_out = translate_chunk_with_recovery(chunk, i, prev_context, pct)
+        out.extend(chunk_out)
+        prev_context = [{"src": c.text, "vi": v.text} for c, v in zip(chunk[-12:], chunk_out[-12:])]
+
+    if duration_rewrite and out:
+        over_indices: list[int] = []
+        for idx, e in enumerate(out):
+            slot_ms = compute_cue_slot_ms(out, idx)
+            if count_vi_words(e.text) > 3 and estimate_vi_speech_ms(e.text, base_rate_pct) > slot_ms * max_speed_ratio:
+                over_indices.append(idx)
+
+        if over_indices:
+            emit_progress(89, f"Đang rút gọn {len(over_indices)} câu quá dài cho khớp thời lượng...")
+            rewrite_sys = (
+                "Bạn là biên tập viên lồng tiếng Việt. Nhiệm vụ: rút gọn các câu dịch bị dài hơn thời lượng cho phép "
+                "để đọc tự nhiên không bị tua nhanh.\n"
+                "Quy tắc:\n"
+                "1. Giữ nguyên ý chính, cảm xúc và đại từ xưng hô hiện có.\n"
+                "2. Cắt bỏ từ thừa/lặp ý, chuyển sang khẩu ngữ ngắn gọn nhưng vẫn trôi chảy.\n"
+                "3. Mỗi câu viết lại KHÔNG được vượt quá `target_max_words` tiếng.\n"
+                "4. Trả về DUY NHẤT JSON object map key số thứ tự sang chuỗi tiếng Việt đã rút gọn."
+            )
+            if bible_block:
+                rewrite_sys += "\n\n" + bible_block
+            if custom_prompt and custom_prompt.strip():
+                rewrite_sys += f"\nYêu cầu riêng cần giữ: {custom_prompt.strip()}"
+
+            rewritten_count = 0
+            for pos in range(0, len(over_indices), 40):
+                batch_idxs = over_indices[pos : pos + 40]
+                pct = min(97, 89 + int((pos / max(1, len(over_indices))) * 8))
+                payload = {}
+                for idx in batch_idxs:
+                    slot_ms = compute_cue_slot_ms(out, idx)
+                    payload[str(out[idx].index)] = {
+                        "src": entries[idx].text,
+                        "vi": out[idx].text,
+                        "slot_sec": round(slot_ms / 1000.0, 2),
+                        "target_max_words": max_vi_words_for_slot(
+                            slot_ms,
+                            max_speed_ratio=max(1.0, max_speed_ratio * 0.94),
+                            base_rate_pct=base_rate_pct,
+                        ),
+                    }
+                try:
+                    rw_map = call_gemini_json(
+                        rewrite_sys,
+                        "Rút gọn các câu sau cho vừa khung thời lượng:\n" + json.dumps(payload, ensure_ascii=False),
+                        pct=pct,
+                        temperature=0.2,
+                    )
+                    for idx in batch_idxs:
+                        cand = str(rw_map.get(str(out[idx].index), "")).strip()
+                        if cand and count_vi_words(cand) < count_vi_words(out[idx].text):
+                            out[idx] = SrtEntry(out[idx].index, out[idx].start_ms, out[idx].end_ms, cand)
+                            rewritten_count += 1
+                except Exception as exc:
+                    print(f"Duration-aware rewrite warning: {exc}", flush=True)
+            print(f"Duration-aware rewrite: shortened {rewritten_count}/{len(over_indices)} over-budget cue(s).", flush=True)
+
     return out
 
 
@@ -417,23 +662,27 @@ def translate_llm(
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
     instructions = build_translation_instructions(genre, custom_prompt)
-    full_outline = "\n".join(f"[{e.index}] {e.text}" for e in entries[:120])
+    eff_batch_size = batch_size if batch_size and batch_size > 0 else (len(entries) if len(entries) <= 45 else 30)
     out: list[SrtEntry] = []
-    for i in range(0, len(entries), batch_size):
-        chunk = entries[i : i + batch_size]
+    prev_ctx: list[dict[str, str]] = []
+    for i in range(0, len(entries), eff_batch_size):
+        chunk = entries[i : i + eff_batch_size]
         pct = int(10 + (i / max(1, len(entries))) * 80)
         emit_progress(pct, f"Đang dịch LLM cụm {i + 1}–{min(len(entries), i + len(chunk))}/{len(entries)}...")
+        local_ctx = build_local_context(entries, i, i + len(chunk), radius=20)
         payload = {str(e.index): e.text for e in chunk}
-        prompt = (
-            f"{instructions}\n\n"
-            f"Ngữ cảnh toàn bộ SRT gốc:\n{full_outline}\n\n"
-            f"Dịch cụm sau sang tiếng Việt:\n{json.dumps(payload, ensure_ascii=False)}"
-        )
-        raw = _llm_chat(url, headers, model, prompt).strip()
+        ctx_parts = [instructions, f"Ngữ cảnh đoạn hội thoại:\n{local_ctx}"]
+        if prev_ctx:
+            ctx_parts.append("Bản dịch ngay trước đó (giữ nguyên xưng hô):\n" + json.dumps(prev_ctx[-10:], ensure_ascii=False))
+        ctx_parts.append(f"Dịch cụm sau sang tiếng Việt:\n{json.dumps(payload, ensure_ascii=False)}")
+        raw = _llm_chat(url, headers, model, "\n\n".join(ctx_parts)).strip()
         mapping = _extract_json_mapping(raw)
+        chunk_out: list[SrtEntry] = []
         for e in chunk:
-            vi = str(mapping.get(str(e.index), e.text)).strip()
-            out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi))
+            vi = str(mapping.get(str(e.index), "")).strip() or e.text
+            chunk_out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi))
+        out.extend(chunk_out)
+        prev_ctx = [{"src": c.text, "vi": v.text} for c, v in zip(chunk[-10:], chunk_out[-10:])]
     return out
 
 
@@ -450,6 +699,10 @@ def main() -> None:
     ap.add_argument("--api-key", default=None, help="One or multiple comma-separated Gemini API keys")
     ap.add_argument("--env-file", default=None, help="Path to .env or .txt file containing Gemini API key(s)")
     ap.add_argument("--base-url", default=None, help="Custom OpenAI-compatible base URL")
+    ap.add_argument("--batch-size", type=int, default=0, help="Cues per request (0 = auto: 1-shot up to 180 cues, 120 with Global Bible above)")
+    ap.add_argument("--no-duration-rewrite", action="store_true", help="Disable post-translation shortening for cues exceeding speaking budget")
+    ap.add_argument("--max-speed-ratio", type=float, default=1.25, help="Target max TTS speed ratio before triggering duration rewrite")
+    ap.add_argument("--base-rate-pct", type=int, default=5, help="Expected TTS base rate percent (e.g. 5 for +5%%)")
     ap.add_argument("--check-only", action="store_true", help="Only verify Gemini API key(s) and exit")
     args = ap.parse_args()
 
@@ -469,11 +722,22 @@ def main() -> None:
         sys.exit(f"No subtitle entries found in {src_path}")
 
     if args.backend == "gemini":
-        translated = translate_gemini(entries, args.model, args.genre, args.api_key, args.env_file, args.custom_prompt)
+        translated = translate_gemini(
+            entries,
+            args.model,
+            args.genre,
+            args.api_key,
+            args.env_file,
+            args.custom_prompt,
+            batch_size=args.batch_size,
+            duration_rewrite=not args.no_duration_rewrite,
+            max_speed_ratio=args.max_speed_ratio,
+            base_rate_pct=args.base_rate_pct,
+        )
     elif args.backend == "google":
         translated = translate_google(entries, args.src, args.dest)
     else:
-        translated = translate_llm(entries, args.backend, args.model, args.genre, args.base_url, args.custom_prompt)
+        translated = translate_llm(entries, args.backend, args.model, args.genre, args.base_url, args.custom_prompt, batch_size=args.batch_size)
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
