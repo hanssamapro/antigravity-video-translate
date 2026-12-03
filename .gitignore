@@ -15,3 +15,5 @@ output/
 temp/
 
 workspace/
+.gemini_key
+.env

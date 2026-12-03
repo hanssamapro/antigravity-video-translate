@@ -4,6 +4,7 @@ import argparse
 import array
 import asyncio
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -11,10 +12,24 @@ import tempfile
 import wave
 from pathlib import Path
 
-from common import SrtEntry, build_ass, ffmpeg_exe, parse_srt, probe_video
+from common import SrtEntry, build_ass, emit_progress, ffmpeg_exe, parse_srt, probe_video, run_ffmpeg_with_progress
 from render_sub import build_video_filter
 
 SAMPLE_RATE = 44100
+
+
+def normalize_rate(rate: str | None) -> str:
+    """Normalize Edge-TTS speaking rate to strict `^[+-]\\d+%$` format."""
+    val = (rate or "").strip()
+    if not val:
+        return "+0%"
+    if re.fullmatch(r"[+-]\d+%", val):
+        return val
+    if re.fullmatch(r"[+-]?\d+", val):
+        return f"+{val}%" if not val.startswith(("+", "-")) else f"{val}%"
+    if re.fullmatch(r"\d+%", val):
+        return f"+{val}"
+    return "+0%"
 
 
 def atempo_chain(speed: float) -> str:
@@ -34,13 +49,31 @@ def atempo_chain(speed: float) -> str:
 async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: str) -> list[Path]:
     import edge_tts
 
+    safe_rate = normalize_rate(rate)
     paths: list[Path] = []
     for i, e in enumerate(entries):
+        pct = int(5 + ((i + 1) / max(1, len(entries))) * 38)
+        emit_progress(pct, f"Đang tạo giọng Edge-TTS câu {i + 1}/{len(entries)}...")
         mp3_path = tmp_dir / f"cue_{i:04d}.mp3"
         text = e.text.replace("\n", " ").strip()
-        comm = edge_tts.Communicate(text, voice=voice, rate=rate)
-        await comm.save(str(mp3_path))
+        if not text:
+            text = "..."
+        last_err: Exception | None = None
+        for attempt in range(5):
+            try:
+                comm = edge_tts.Communicate(text, voice=voice, rate=safe_rate)
+                await comm.save(str(mp3_path))
+                if mp3_path.exists() and mp3_path.stat().st_size > 0:
+                    last_err = None
+                    break
+            except Exception as exc:
+                last_err = exc
+                await asyncio.sleep(1.2 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
         paths.append(mp3_path)
+        if i + 1 < len(entries):
+            await asyncio.sleep(0.25)
     return paths
 
 
@@ -155,8 +188,10 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        print(f"Synthesizing {len(entries)} cues with {args.voice}...")
+        emit_progress(4, f"Đang tạo giọng đọc {len(entries)} câu...")
+        print(f"Synthesizing {len(entries)} cues with {args.voice}...", flush=True)
         mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate))
+        emit_progress(45, "Đang ghép timeline giọng nói...")
         dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
 
         ff = ffmpeg_exe()
@@ -164,6 +199,7 @@ def main() -> None:
         if not has_audio:
             af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"
         elif args.separate_vocals:
+            emit_progress(50, "Đang tách nhạc nền bằng demucs...")
             bgm = separate_bgm(video, tmp_dir)
             cmd += ["-i", str(bgm)]
             af = f"[2:a]volume={args.bgm_volume}[bgm];[1:a]pan=stereo|c0=c0|c1=c0[vox];[bgm][vox]amix=inputs=2:duration=first:normalize=0[aout]"
@@ -185,9 +221,11 @@ def main() -> None:
             cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy"]
 
         cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)]
-        subprocess.run(cmd, cwd=tmp_dir, check=True)
+        emit_progress(52, "Đang render video & trộn âm thanh...")
+        run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=52, pct_end=99, label="Render Lồng Tiếng")
 
-    print("Rendered dubbed video:", out)
+    emit_progress(100, "Xuất Lồng Tiếng MP4 hoàn tất")
+    print("Rendered dubbed video:", out, flush=True)
 
 
 if __name__ == "__main__":

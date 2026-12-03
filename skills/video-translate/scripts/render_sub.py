@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from common import build_ass, ffmpeg_exe, parse_mask_box, parse_srt, probe_video
+from common import build_ass, emit_progress, ffmpeg_exe, parse_mask_box, parse_srt, probe_video, run_ffmpeg_with_progress
 
 
 def build_video_filter(
@@ -53,7 +53,9 @@ def main() -> None:
     if not entries:
         sys.exit(f"No subtitle entries in {srt_path}")
 
-    width, height, _, _ = probe_video(video)
+    width, height, dur_s, _ = probe_video(video)
+    if dur_s <= 0:
+        dur_s = (entries[-1].end_ms / 1000.0) + 1.0
     ass_text = build_ass(entries, width, height, args.font, args.font_size, args.margin_v)
     vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass")
 
@@ -69,9 +71,11 @@ def main() -> None:
             "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p",
             "-c:a", "copy", "-movflags", "+faststart", str(out),
         ]
-        subprocess.run(cmd, cwd=tmp_dir, check=True)
+        emit_progress(5, "Bắt đầu ghép phụ đề VietSub...")
+        run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=5, pct_end=99, label="Render VietSub")
 
-    print("Rendered VietSub:", out)
+    emit_progress(100, "Xuất VietSub hoàn tất")
+    print("Rendered VietSub:", out, flush=True)
 
 
 if __name__ == "__main__":

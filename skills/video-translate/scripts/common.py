@@ -172,3 +172,66 @@ def parse_mask_box(box_str: str, width: int, height: int) -> tuple[int, int, int
     w -= w % 2
     h -= h % 2
     return x, y, max(2, w), max(2, h)
+
+
+def emit_progress(pct: int, msg: str) -> None:
+    """Emit standardized progress line parsed by Web UI."""
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS {clamped}%] {msg}", flush=True)
+
+
+def run_ffmpeg_with_progress(
+    cmd: list[str],
+    total_dur_s: float,
+    cwd: Path | None = None,
+    pct_start: int = 0,
+    pct_end: int = 99,
+    label: str = "Đang render FFmpeg",
+) -> None:
+    """Execute FFmpeg and emit real-time [PROGRESS N%] updates using -progress pipe:1."""
+    full_cmd = list(cmd)
+    if "-progress" not in full_cmd:
+        insert_idx = 2 if len(full_cmd) > 2 and full_cmd[1] == "-y" else 1
+        full_cmd[insert_idx:insert_idx] = ["-progress", "pipe:1", "-nostats"]
+
+    proc = subprocess.Popen(
+        full_cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    last_pct = -1
+    err_lines: list[str] = []
+    dur = max(0.5, float(total_dur_s or 0.0))
+
+    for raw in proc.stdout:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("out_time_us="):
+            try:
+                us = int(line.split("=", 1)[1])
+                cur_s = max(0.0, us / 1_000_000.0)
+                frac = min(1.0, cur_s / dur)
+                pct = int(pct_start + frac * (pct_end - pct_start))
+                pct = max(pct_start, min(pct_end, pct))
+                if pct != last_pct:
+                    last_pct = pct
+                    emit_progress(pct, f"{label} ({cur_s:.1f}s / {dur:.1f}s)")
+            except ValueError:
+                pass
+        elif "=" not in line or line.startswith("progress="):
+            if not line.startswith("progress="):
+                err_lines.append(line)
+                if len(err_lines) > 30:
+                    err_lines.pop(0)
+
+    rc = proc.wait()
+    if rc != 0:
+        if err_lines:
+            print("\n".join(err_lines), file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(rc, full_cmd)

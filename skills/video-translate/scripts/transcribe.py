@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from common import SrtEntry, ffmpeg_exe, format_srt
+from common import SrtEntry, emit_progress, ffmpeg_exe, format_srt, probe_video
 
 
 def extract_wav(video: Path, wav: Path) -> None:
@@ -49,32 +49,46 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     device, compute_type = pick_device(args.device, args.compute_type)
-    print(f"Loading faster-whisper '{args.model}' on {device} ({compute_type})...")
+    emit_progress(8, f"Đang nạp model Whisper '{args.model}' ({device})...")
+    print(f"Loading faster-whisper '{args.model}' on {device} ({compute_type})...", flush=True)
     model = WhisperModel(args.model, device=device, compute_type=compute_type)
+    _, _, total_dur_s, _ = probe_video(video)
 
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "audio_16k.wav"
+        emit_progress(18, "Đang tách âm thanh 16kHz...")
         extract_wav(video, wav)
+        emit_progress(25, "Đang nhận diện giọng nói...")
         segments, info = model.transcribe(
             str(wav),
             language=args.lang,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
         )
-        print(f"Detected language: {info.language} (prob {info.language_probability:.2f})")
-        entries = [
-            SrtEntry(
-                index=i,
-                start_ms=int(round(seg.start * 1000)),
-                end_ms=int(round(seg.end * 1000)),
-                text=seg.text.strip(),
+        print(f"Detected language: {info.language} (prob {info.language_probability:.2f})", flush=True)
+        entries = []
+        last_pct = 25
+        for seg in segments:
+            txt = seg.text.strip()
+            if not txt:
+                continue
+            entries.append(
+                SrtEntry(
+                    index=len(entries) + 1,
+                    start_ms=int(round(seg.start * 1000)),
+                    end_ms=int(round(seg.end * 1000)),
+                    text=txt,
+                )
             )
-            for i, seg in enumerate(segments, start=1)
-            if seg.text.strip()
-        ]
+            if total_dur_s > 0:
+                pct = min(98, max(25, int(25 + (seg.end / total_dur_s) * 73)))
+                if pct >= last_pct + 3:
+                    last_pct = pct
+                    emit_progress(pct, f"Đang tách thoại ({seg.end:.1f}s / {total_dur_s:.1f}s · {len(entries)} câu)")
 
     out.write_text(format_srt(entries), encoding="utf-8")
-    print(f"Wrote {len(entries)} lines to {out}")
+    emit_progress(100, f"Tách xong {len(entries)} câu thoại")
+    print(f"Wrote {len(entries)} lines to {out}", flush=True)
 
 
 if __name__ == "__main__":

@@ -5,18 +5,47 @@ import http.server
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
 
 from common import SrtEntry, ffmpeg_exe, format_srt, parse_srt
+from translate_srt import check_gemini_key
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 STATE_LOCK = threading.Lock()
-JOB_STATE = {"running": False, "logs": [], "last_output": "", "exit_code": None}
+JOB_STATE = {
+    "running": False,
+    "state": "idle",
+    "job_name": "",
+    "progress": 0,
+    "stage_text": "Sẵn sàng",
+    "started_at": 0.0,
+    "elapsed_s": 0.0,
+    "logs": [],
+    "last_output": "",
+    "last_output_ts": 0,
+    "exit_code": None,
+}
+PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
+GEMINI_CHECK_CACHE: dict[tuple[str, str], tuple[float, bool, str]] = {}
+
+
+def check_gemini_cached(api_key: str, model: str) -> tuple[bool, str]:
+    now = time.time()
+    ck = (api_key, model)
+    cached = GEMINI_CHECK_CACHE.get(ck)
+    if cached and (now - cached[0]) < 300:
+        return cached[1], cached[2]
+    ok, msg = check_gemini_key(api_key, model)
+    if ok:
+        GEMINI_CHECK_CACHE[ck] = (now, ok, msg)
+    return ok, msg
 
 
 def append_log(line: str) -> None:
@@ -26,17 +55,32 @@ def append_log(line: str) -> None:
             JOB_STATE["logs"] = JOB_STATE["logs"][-400:]
 
 
-def run_job(cmd: list[str], output_path: str = "") -> None:
+def run_job(
+    cmd: list[str],
+    output_path: str = "",
+    extra_env: dict[str, str] | None = None,
+    job_name: str = "Đang xử lý",
+) -> None:
     with STATE_LOCK:
         if JOB_STATE["running"]:
             return
         JOB_STATE["running"] = True
+        JOB_STATE["state"] = "running"
+        JOB_STATE["job_name"] = job_name
+        JOB_STATE["progress"] = 2
+        JOB_STATE["stage_text"] = "Đang khởi chạy..."
+        JOB_STATE["started_at"] = time.time()
+        JOB_STATE["elapsed_s"] = 0.0
         JOB_STATE["logs"] = [f"$ {' '.join(cmd)}"]
         JOB_STATE["exit_code"] = None
 
     def worker() -> None:
         code = -1
         try:
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            if extra_env:
+                env.update(extra_env)
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -44,9 +88,20 @@ def run_job(cmd: list[str], output_path: str = "") -> None:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=env,
             )
             assert proc.stdout is not None
             for line in proc.stdout:
+                stripped = line.strip()
+                m = PROGRESS_RE.match(stripped)
+                if m:
+                    pct = max(0, min(100, int(m.group(1))))
+                    txt = m.group(2).strip()
+                    with STATE_LOCK:
+                        JOB_STATE["progress"] = pct
+                        if txt:
+                            JOB_STATE["stage_text"] = txt
+                    continue
                 append_log(line)
             code = proc.wait()
         except Exception as exc:
@@ -55,8 +110,17 @@ def run_job(cmd: list[str], output_path: str = "") -> None:
             with STATE_LOCK:
                 JOB_STATE["running"] = False
                 JOB_STATE["exit_code"] = code
-                if code == 0 and output_path:
-                    JOB_STATE["last_output"] = output_path
+                JOB_STATE["elapsed_s"] = round(max(0.0, time.time() - float(JOB_STATE["started_at"] or time.time())), 1)
+                if code == 0:
+                    JOB_STATE["state"] = "done"
+                    JOB_STATE["progress"] = 100
+                    JOB_STATE["stage_text"] = f"{job_name}: Hoàn thành ✓"
+                    if output_path:
+                        JOB_STATE["last_output"] = output_path
+                        JOB_STATE["last_output_ts"] = time.time()
+                else:
+                    JOB_STATE["state"] = "error"
+                    JOB_STATE["stage_text"] = f"{job_name}: Lỗi (code {code}) — Xem Nhật ký bên dưới ✗"
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -98,6 +162,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
   pre#logs { background: #020617; color: #cbd5e1; padding: 10px; border-radius: 6px; font-size: 12px; height: 150px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
   video { width: 100%; max-height: 280px; border-radius: 8px; background: #000; }
   .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #0f172a; color: var(--muted); border: 1px solid var(--border); }
+  .progress-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px; margin-bottom: 14px; }
+  .progress-card.running { border-color: rgba(56, 189, 248, 0.55); }
+  .progress-card.done { border-color: rgba(34, 197, 94, 0.55); }
+  .progress-card.error { border-color: rgba(239, 68, 68, 0.7); background: rgba(127, 29, 29, 0.2); }
+  .progress-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 13px; font-weight: 600; flex-wrap: wrap; }
+  .progress-left { display: flex; align-items: center; gap: 8px; }
+  .status-dot { width: 10px; height: 10px; border-radius: 50%; background: #64748b; display: inline-block; flex-shrink: 0; }
+  .progress-card.running .status-dot { background: #38bdf8; box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.25); animation: pulse 1.2s infinite; }
+  .progress-card.done .status-dot { background: #22c55e; }
+  .progress-card.error .status-dot { background: #ef4444; }
+  @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
+  .progress-track { width: 100%; height: 10px; background: #020617; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.3s ease; border-radius: 999px; }
+  .progress-card.done .progress-fill { background: linear-gradient(90deg, #16a34a, #4ade80); }
+  .progress-card.error .progress-fill { background: #ef4444; }
   @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -105,6 +184,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div style="max-width:1400px;margin:0 auto;">
   <h1>Video Translate UI <span class="pill" id="statusPill">Sẵn sàng</span></h1>
   <div class="sub">Upload video → Kéo chuột khoanh vùng che chữ Trung gốc → Tách thoại / Dịch SRT → Xuất VietSub hoặc Lồng tiếng Việt</div>
+
+  <div id="progressCard" class="progress-card">
+    <div class="progress-head">
+      <div class="progress-left">
+        <span class="status-dot"></span>
+        <span id="progressTitle">Chưa có tác vụ nào đang chạy</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span id="progressTimer" class="pill">00:00</span>
+        <span id="progressPct" class="pill">0%</span>
+      </div>
+    </div>
+    <div class="progress-track">
+      <div id="progressFill" class="progress-fill"></div>
+    </div>
+  </div>
 
   <div class="grid">
     <div>
@@ -164,19 +259,46 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="cuda">cuda (GPU)</option>
             </select>
           </label>
-          <button onclick="runTranscribe()">Tách thoại (0 token)</button>
+          <button data-job-btn="1" onclick="runTranscribe()">Tách thoại (0 token)</button>
         </div>
         <div class="row">
           <label>Backend dịch
-            <select id="trBackend">
-              <option value="google" selected>Google (0 token)</option>
+            <select id="trBackend" onchange="toggleTranslateFields()">
+              <option value="gemini" selected>Gemini API (Chuẩn phim)</option>
+              <option value="google">Google (0 token)</option>
               <option value="ollama">Ollama Local</option>
             </select>
           </label>
-          <label>Ollama model
+          <label id="geminiModelWrap">Model Gemini
+            <select id="geminiModel">
+              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Nhanh &amp; Chuẩn)</option>
+              <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+              <option value="gemini-pro-latest">gemini-pro-latest (Chất lượng cao)</option>
+            </select>
+          </label>
+          <label id="geminiKeyWrap">Gemini API Key
+            <input type="password" id="geminiKey" placeholder="Dán AIza... (tự lưu cục bộ)" style="width:185px" />
+          </label>
+          <button id="checkGeminiBtn" class="secondary" type="button" onclick="checkGeminiApi()" style="margin-top:16px;">Kiểm tra Key</button>
+          <span id="apiCheckStatus" class="pill" style="margin-top:16px;display:none;"></span>
+          <label id="ollamaModelWrap" style="display:none;">Ollama model
             <input type="text" id="ollamaModel" value="qwen2.5:7b" style="width:120px" />
           </label>
-          <button onclick="runTranslate()">Dịch sang tiếng Việt</button>
+        </div>
+        <div class="row">
+          <label id="genreWrap">Văn phong dịch
+            <select id="trGenre">
+              <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)" selected>Drama / Ngôn tình (anh - em)</option>
+              <option value="tu tiên / cổ trang (huynh - muội, tại hạ - các hạ, sư phụ - đồ nhi)">Tu tiên / Cổ trang</option>
+              <option value="công sở / đời thường hài hước, bắt trend TikTok tự nhiên">Hài hước / Đời thường</option>
+              <option value="thú cưng nhân hóa hài hước (con sen - trẫm - tui)">Thú cưng nhân hóa</option>
+              <option value="kinh dị / tâm linh, câu ngắn dứt khoát lạnh gáy">Kinh dị / Tâm linh</option>
+              <option value="review / thuyết minh kiến thức mạch lạc, nhấn hook">Review / Thuyết minh</option>
+            </select>
+          </label>
+          <button data-job-btn="1" onclick="runTranslate()">Dịch sang tiếng Việt</button>
           <button class="secondary" onclick="loadSrts()">Tải lại SRT</button>
         </div>
       </div>
@@ -201,8 +323,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
         </div>
         <div class="row">
-          <button class="success" onclick="runRenderSub()">Xuất VietSub MP4</button>
-          <button class="success" onclick="runDub()">Xuất Lồng Tiếng MP4</button>
+          <button class="success" data-job-btn="1" onclick="runRenderSub()">Xuất VietSub MP4</button>
+          <button class="success" data-job-btn="1" onclick="runDub()">Xuất Lồng Tiếng MP4</button>
         </div>
       </div>
     </div>
@@ -301,7 +423,11 @@ async function loadFrame() {
 
 async function postJson(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-  return r.json();
+  const data = await r.json();
+  if (!r.ok || data.error) {
+    alert(data.error || ('Lỗi HTTP ' + r.status));
+  }
+  return data;
 }
 
 function runTranscribe() {
@@ -312,16 +438,52 @@ function runTranscribe() {
   });
 }
 
+function toggleTranslateFields() {
+  const b = document.getElementById('trBackend').value;
+  document.getElementById('geminiModelWrap').style.display = b === 'gemini' ? '' : 'none';
+  document.getElementById('geminiKeyWrap').style.display = b === 'gemini' ? '' : 'none';
+  document.getElementById('checkGeminiBtn').style.display = b === 'gemini' ? '' : 'none';
+  document.getElementById('ollamaModelWrap').style.display = b === 'ollama' ? '' : 'none';
+  document.getElementById('genreWrap').style.display = (b === 'gemini' || b === 'ollama') ? '' : 'none';
+}
+
+async function checkGeminiApi() {
+  const pill = document.getElementById('apiCheckStatus');
+  pill.style.display = 'inline-block';
+  pill.textContent = 'Đang kiểm tra...';
+  const r = await fetch('/api/check_gemini', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      model: document.getElementById('geminiModel').value,
+      apiKey: document.getElementById('geminiKey').value.trim()
+    })
+  });
+  const data = await r.json();
+  pill.textContent = data.ok ? 'API OK ✓' : 'Lỗi Key ✗';
+  pill.style.color = data.ok ? '#4ade80' : '#f87171';
+  if (!data.ok) alert(data.error || data.message || 'API Key không hợp lệ');
+}
+
 function runTranslate() {
+  const b = document.getElementById('trBackend').value;
+  const model = b === 'gemini'
+    ? document.getElementById('geminiModel').value
+    : document.getElementById('ollamaModel').value;
   postJson('/api/translate', {
-    backend: document.getElementById('trBackend').value,
-    model: document.getElementById('ollamaModel').value,
+    backend: b,
+    model,
+    genre: document.getElementById('trGenre').value,
+    apiKey: document.getElementById('geminiKey').value.trim(),
     src: document.getElementById('srcLang').value || 'auto'
   });
 }
 
 function runRenderSub() {
   postJson('/api/render_sub', {
+    backend: document.getElementById('trBackend').value,
+    model: document.getElementById('geminiModel').value,
+    apiKey: document.getElementById('geminiKey').value.trim(),
     maskMode: document.getElementById('maskMode').value,
     maskBox: document.getElementById('maskBox').value
   });
@@ -329,6 +491,9 @@ function runRenderSub() {
 
 function runDub() {
   postJson('/api/dub', {
+    backend: document.getElementById('trBackend').value,
+    model: document.getElementById('geminiModel').value,
+    apiKey: document.getElementById('geminiKey').value.trim(),
     voice: document.getElementById('voice').value,
     rate: document.getElementById('voiceRate').value,
     separateVocals: document.getElementById('sepVocals').checked,
@@ -366,25 +531,91 @@ async function saveViSrt() {
   alert('Đã lưu work/vi.srt');
 }
 
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return mm + ':' + ss;
+}
+
 let lastOut = '';
+let wasRunning = false;
+let keyInitialized = false;
 setInterval(async () => {
   try {
     const res = await fetch('/api/status');
     const st = await res.json();
-    document.getElementById('statusPill').textContent = st.running ? 'Đang xử lý...' : 'Sẵn sàng';
-    document.getElementById('logs').textContent = st.logs.join('\n') || 'Chưa có tác vụ nào.';
+    const state = st.state || (st.running ? 'running' : 'idle');
+    const card = document.getElementById('progressCard');
+    card.className = 'progress-card ' + (state !== 'idle' ? state : '');
+
+    const pill = document.getElementById('statusPill');
+    if (state === 'running') {
+      pill.textContent = 'Đang chạy... ' + (st.progress || 0) + '%';
+      pill.style.color = '#38bdf8';
+    } else if (state === 'done') {
+      pill.textContent = 'Hoàn thành ✓';
+      pill.style.color = '#4ade80';
+    } else if (state === 'error') {
+      pill.textContent = 'Lỗi ✗';
+      pill.style.color = '#f87171';
+    } else {
+      pill.textContent = 'Sẵn sàng';
+      pill.style.color = '';
+    }
+
+    const titleEl = document.getElementById('progressTitle');
+    if (state === 'running') {
+      titleEl.textContent = (st.job_name ? st.job_name + ' — ' : '') + (st.stage_text || 'Đang xử lý...');
+    } else if (state === 'done' || state === 'error') {
+      titleEl.textContent = st.stage_text || (state === 'done' ? 'Hoàn thành ✓' : 'Lỗi ✗');
+    } else {
+      titleEl.textContent = 'Sẵn sàng — chọn bước muốn chạy bên dưới';
+    }
+
+    const pct = Math.max(0, Math.min(100, Number(st.progress || 0)));
+    document.getElementById('progressFill').style.width = pct + '%';
+    document.getElementById('progressPct').textContent = pct + '%';
+    document.getElementById('progressTimer').textContent = fmtDuration(st.elapsed_s || 0);
+
+    document.querySelectorAll('button[data-job-btn]').forEach(btn => {
+      btn.disabled = Boolean(st.running);
+    });
+
+    const logsEl = document.getElementById('logs');
+    const prevLogs = logsEl.textContent;
+    const nextLogs = st.logs.join('\n') || 'Chưa có tác vụ nào.';
+    if (prevLogs !== nextLogs) {
+      logsEl.textContent = nextLogs;
+      logsEl.scrollTop = logsEl.scrollHeight;
+    }
+
+    if (!keyInitialized) {
+      keyInitialized = true;
+      if (st.has_gemini_key) {
+        document.getElementById('geminiKey').placeholder = 'Đã lưu sẵn key (để trống = dùng key cũ)';
+      }
+    }
     if (st.video && document.getElementById('videoPathPill').textContent === 'Chưa có video') {
       document.getElementById('videoPathPill').textContent = st.video;
       loadFrame();
       loadSrts();
     }
-    if (st.last_output && st.last_output !== lastOut && !st.running) {
-      lastOut = st.last_output;
-      document.getElementById('outVideo').src = '/media/' + encodeURIComponent(lastOut) + '?_=' + Date.now();
-      document.getElementById('outLink').textContent = 'File đã xuất: ' + lastOut;
+    if (wasRunning && !st.running && st.exit_code === 0) {
+      loadSrts();
+    }
+    wasRunning = Boolean(st.running);
+    if (st.last_output && !st.running) {
+      const outKey = st.last_output + '|' + (st.last_output_ts || 0);
+      if (outKey !== lastOut) {
+        lastOut = outKey;
+        document.getElementById('outVideo').src = '/media/' + encodeURIComponent(st.last_output) + '?_=' + Date.now();
+        document.getElementById('outLink').textContent = 'File đã xuất: ' + st.last_output;
+      }
     }
   } catch {}
-}, 1200);
+}, 900);
+toggleTranslateFields();
 </script>
 </body>
 </html>
@@ -396,7 +627,64 @@ def make_handler(workdir: Path):
     out_dir = workdir / "output"
     work.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    current = {"video": work / "input.mp4" if (work / "input.mp4").exists() else None}
+    def find_existing_video() -> Path | None:
+        if (work / "input.mp4").exists():
+            return work / "input.mp4"
+        vids = [p for p in work.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi"}]
+        return max(vids, key=lambda p: p.stat().st_mtime) if vids else None
+
+    def find_existing_output() -> tuple[str, float]:
+        outs = [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"} and p.stat().st_size > 0]
+        if not outs:
+            return "", 0
+        newest = max(outs, key=lambda p: p.stat().st_mtime)
+        return f"output/{newest.name}", newest.stat().st_mtime
+
+    with STATE_LOCK:
+        if not JOB_STATE["last_output"]:
+            rel_out, mtime_out = find_existing_output()
+            if rel_out:
+                JOB_STATE["last_output"] = rel_out
+                JOB_STATE["last_output_ts"] = mtime_out
+
+    def resolve_gemini_key(supplied: str = "") -> str:
+        key_file = workdir / ".gemini_key"
+        cleaned = (supplied or "").strip()
+        if cleaned:
+            key_file.write_text(cleaned, encoding="utf-8")
+            return cleaned
+        if key_file.exists():
+            saved = key_file.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved
+        return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+    def validate_before_render(body: dict) -> tuple[bool, str, Path | None]:
+        vi_srt = work / "vi.srt"
+        src_srt = work / "source.srt"
+        if not vi_srt.exists():
+            return False, "Chưa có bản dịch tiếng Việt (work/vi.srt)! Hãy chạy 'Tách thoại' rồi 'Dịch sang tiếng Việt' trước khi render.", None
+        if src_srt.exists() and src_srt.stat().st_mtime > vi_srt.stat().st_mtime + 1.0:
+            return False, "Thoại gốc (source.srt) mới hơn bản dịch (vi.srt)! Hãy bấm 'Dịch sang tiếng Việt' lại trước khi render.", None
+
+        backend = (body.get("backend") or "gemini").strip()
+        if backend == "gemini":
+            model = (body.get("model") or "gemini-3.5-flash-lite").strip()
+            api_key = resolve_gemini_key(body.get("apiKey") or "")
+            ok, msg = check_gemini_cached(api_key, model)
+            if not ok:
+                return False, f"Kiểm tra API trước khi render thất bại: {msg}", None
+            meta_file = work / ".srt_meta.json"
+            if meta_file.exists():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if meta.get("backend") == "google":
+                        return False, "Phụ đề vi.srt hiện đang là bản dịch Google cũ (chưa dịch bằng Gemini API)! Hãy bấm 'Dịch sang tiếng Việt' bằng Gemini trước khi render.", None
+                except Exception:
+                    pass
+        return True, "OK", vi_srt
+
+    current = {"video": find_existing_video()}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):  # noqa: A002
@@ -429,6 +717,11 @@ def make_handler(workdir: Path):
             if parsed.path == "/api/status":
                 with STATE_LOCK:
                     payload = dict(JOB_STATE)
+                if payload.get("running") and payload.get("started_at"):
+                    payload["elapsed_s"] = round(max(0.0, time.time() - float(payload["started_at"])), 1)
+                key_file = workdir / ".gemini_key"
+                has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or (key_file.exists() and key_file.read_text(encoding="utf-8").strip()))
+                payload["has_gemini_key"] = has_key
                 payload["video"] = str(current["video"].name) if current["video"] and current["video"].exists() else ""
                 self._send_json(payload)
                 return
@@ -507,14 +800,29 @@ def make_handler(workdir: Path):
                         f.write(chunk)
                         rem -= len(chunk)
                 current["video"] = dest
+                for stale in (work / "source.srt", work / "vi.srt", work / ".srt_meta.json"):
+                    if stale.exists():
+                        stale.unlink()
                 self._send_json({"video": dest.name})
                 return
 
             body = self._read_json()
+            if parsed.path == "/api/check_gemini":
+                model = (body.get("model") or "gemini-3.5-flash-lite").strip()
+                api_key = resolve_gemini_key(body.get("apiKey") or "")
+                ok, msg = check_gemini_cached(api_key, model)
+                self._send_json({"ok": ok, "message": msg, "error": "" if ok else msg}, status=200 if ok else 400)
+                return
+
             vid = current["video"]
             if parsed.path == "/api/save_srt":
                 entries = [SrtEntry(e["index"], e["start_ms"], e["end_ms"], e["text"]) for e in body.get("entries", [])]
-                (work / "vi.srt").write_text(format_srt(entries), encoding="utf-8")
+                vi_path = work / "vi.srt"
+                vi_path.write_text(format_srt(entries), encoding="utf-8")
+                (work / ".srt_meta.json").write_text(
+                    json.dumps({"backend": "manual", "vi_mtime": vi_path.stat().st_mtime}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
                 self._send_json({"ok": True})
                 return
 
@@ -526,30 +834,64 @@ def make_handler(workdir: Path):
                 cmd = [sys.executable, str(SCRIPTS_DIR / "transcribe.py"), str(vid), "--output", str(work / "source.srt"), "--model", body.get("model", "small"), "--device", body.get("device", "auto")]
                 if body.get("lang"):
                     cmd += ["--lang", body["lang"]]
-                run_job(cmd)
+                run_job(cmd, job_name="Tách thoại (Whisper)")
             elif parsed.path == "/api/translate":
-                cmd = [sys.executable, str(SCRIPTS_DIR / "translate_srt.py"), str(work / "source.srt"), "--output", str(work / "vi.srt"), "--backend", body.get("backend", "google"), "--model", body.get("model", "qwen2.5:7b")]
+                src_srt = work / "source.srt"
+                if not src_srt.exists():
+                    self._send_json({"error": "Chưa có file thoại gốc (source.srt)! Hãy bấm 'Tách thoại (0 token)' trước."}, status=400)
+                    return
+                backend = body.get("backend", "gemini")
+                model = body.get("model", "gemini-3.5-flash-lite" if backend == "gemini" else "qwen2.5:7b")
+                genre = body.get("genre", "đời thường / ngôn tình / drama")
+                cmd = [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "translate_srt.py"),
+                    str(src_srt),
+                    "--output",
+                    str(work / "vi.srt"),
+                    "--backend",
+                    backend,
+                    "--model",
+                    model,
+                    "--genre",
+                    genre,
+                ]
                 if body.get("src"):
                     cmd += ["--src", "zh-CN" if body["src"] == "zh" else body["src"]]
-                run_job(cmd)
+                extra_env = {}
+                if backend == "gemini":
+                    api_key = resolve_gemini_key(body.get("apiKey") or "")
+                    ok, msg = check_gemini_cached(api_key, model)
+                    if not ok:
+                        self._send_json({"error": msg}, status=400)
+                        return
+                    extra_env["GEMINI_API_KEY"] = api_key
+                run_job(cmd, extra_env=extra_env, job_name=f"Dịch phụ đề ({backend})")
             elif parsed.path == "/api/render_sub":
+                ok, msg, srt_file = validate_before_render(body)
+                if not ok or srt_file is None:
+                    self._send_json({"error": msg}, status=400)
+                    return
                 out_file = out_dir / "vietsub.mp4"
-                srt_file = work / "vi.srt" if (work / "vi.srt").exists() else work / "source.srt"
                 cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(vid), str(srt_file), "--output", str(out_file), "--mask-mode", body.get("maskMode", "none")]
                 if body.get("maskBox"):
                     cmd += ["--mask-box", body["maskBox"]]
-                run_job(cmd, "output/vietsub.mp4")
+                run_job(cmd, "output/vietsub.mp4", job_name="Xuất VietSub MP4")
             elif parsed.path == "/api/dub":
+                ok, msg, srt_file = validate_before_render(body)
+                if not ok or srt_file is None:
+                    self._send_json({"error": msg}, status=400)
+                    return
                 out_file = out_dir / "dubbed.mp4"
-                srt_file = work / "vi.srt" if (work / "vi.srt").exists() else work / "source.srt"
-                cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(vid), str(srt_file), "--output", str(out_file), "--voice", body.get("voice", "vi-VN-NamMinhNeural"), "--rate", body.get("rate", "+5%")]
+                raw_rate = (body.get("rate") or "").strip() or "+0%"
+                cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(vid), str(srt_file), "--output", str(out_file), "--voice", body.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
                 if body.get("separateVocals"):
                     cmd += ["--separate-vocals"]
                 if body.get("withSub"):
                     cmd += ["--with-sub", "--mask-mode", body.get("maskMode", "none")]
                     if body.get("maskBox"):
                         cmd += ["--mask-box", body["maskBox"]]
-                run_job(cmd, "output/dubbed.mp4")
+                run_job(cmd, "output/dubbed.mp4", job_name="Xuất Lồng Tiếng MP4")
             self._send_json({"started": True})
 
     return Handler
