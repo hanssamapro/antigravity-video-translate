@@ -281,6 +281,17 @@ def translate_gemini(
     def build_url(m: str, key: str) -> str:
         return f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(m)}:generateContent?key={urllib.parse.quote(key)}"
 
+    def call_gemini(m: str, key: str, body_bytes: bytes) -> str:
+        req = urllib.request.Request(
+            build_url(m, key),
+            data=body_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+
     system_instruction = build_translation_instructions(genre, custom_prompt)
     # Full script outline (up to 160 lines) gives Gemini complete context from line 1
     full_outline = "\n".join(f"[{e.index}] {e.text}" for e in entries[:160])
@@ -289,6 +300,7 @@ def translate_gemini(
     prev_context: list[dict[str, str]] = []
     dead_keys: set[str] = set()
     key_idx = 0
+    active_model = chosen_model
 
     for i in range(0, len(entries), batch_size):
         chunk = entries[i : i + batch_size]
@@ -318,7 +330,6 @@ def translate_gemini(
         }).encode("utf-8")
 
         raw_resp = ""
-        active_model = chosen_model
         last_err = ""
         max_rounds = 2
         succeeded = False
@@ -334,28 +345,18 @@ def translate_gemini(
                 cur_key = keys[key_idx % len(keys)]
                 key_label = f"Key #{(key_idx % len(keys)) + 1} ({mask_key(cur_key)})"
                 try:
-                    req = urllib.request.Request(
-                        build_url(active_model, cur_key),
-                        data=req_body,
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=120) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                    raw_resp = data["candidates"][0]["content"]["parts"][0]["text"]
+                    raw_resp = call_gemini(active_model, cur_key, req_body)
                     succeeded = True
                     break
                 except urllib.error.HTTPError as exc:
                     err_body = exc.read().decode("utf-8", errors="replace")
-                    if exc.code == 404 and active_model != fallback_model:
-                        print(f"Model '{active_model}' không khả dụng (404), tự chuyển sang '{fallback_model}'...", flush=True)
+                    is_free_zero = exc.code == 429 and ("limit: 0" in err_body.lower() or "limit:0" in err_body.lower())
+                    if (exc.code == 404 or is_free_zero) and active_model != fallback_model:
+                        reason = "404 không khả dụng" if exc.code == 404 else "gói Free bị limit: 0 (yêu cầu trả phí)"
+                        print(f"Model '{active_model}' {reason}, tự chuyển sang '{fallback_model}'...", flush=True)
                         active_model = fallback_model
-                        # Retry same key with fallback model immediately
                         try:
-                            req = urllib.request.Request(build_url(active_model, cur_key), data=req_body, headers={"Content-Type": "application/json"}, method="POST")
-                            with urllib.request.urlopen(req, timeout=120) as resp:
-                                data = json.loads(resp.read().decode("utf-8"))
-                            raw_resp = data["candidates"][0]["content"]["parts"][0]["text"]
+                            raw_resp = call_gemini(active_model, cur_key, req_body)
                             succeeded = True
                             break
                         except urllib.error.HTTPError as exc2:
@@ -376,6 +377,9 @@ def translate_gemini(
             if succeeded:
                 break
             if round_no + 1 < max_rounds and any(k not in dead_keys for k in keys):
+                if active_model != fallback_model:
+                    print(f"Model '{active_model}' quá tải/hết quota trên toàn bộ key -> chuyển sang '{fallback_model}'...", flush=True)
+                    active_model = fallback_model
                 emit_progress(pct, "Các key tạm nghẽn, đang chờ 3s rồi thử lại...")
                 time.sleep(3.0)
 

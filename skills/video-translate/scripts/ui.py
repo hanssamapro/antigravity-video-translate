@@ -295,11 +295,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
           <label id="geminiModelWrap">Model Gemini
             <select id="geminiModel">
-              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Nhanh &amp; Chuẩn)</option>
+              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Nhanh &amp; Chuẩn - Khuyên dùng Free Key)</option>
               <option value="gemini-3.5-flash">gemini-3.5-flash</option>
               <option value="gemini-3.8-flash">gemini-3.8-flash</option>
               <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-              <option value="gemini-pro-latest">gemini-pro-latest (Chất lượng cao)</option>
+              <option value="gemini-pro-latest">gemini-pro-latest (Cần Billing trả phí - Free key dễ 429)</option>
             </select>
           </label>
           <label id="geminiKeyWrap">Gemini API Key (hoặc nhiều key cách nhau dấu phẩy)
