@@ -81,14 +81,19 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
         off = r * scan_w
         xs: list[int] = []
         for c in range(2, scan_w - 2):
-            if frame[off + c] < 200:
+            v = frame[off + c]
+            if v < 200:
                 continue
-            if (
-                frame[off + c - 2] <= 105
-                or frame[off + c + 2] <= 105
-                or frame[off - scan_w + c] <= 105
-                or frame[off + scan_w + c] <= 105
-            ):
+            # Relative local contrast (works over dark boards, green grass, AND bright bellies with soft drop shadows)
+            min_nb = min(
+                frame[off + c - 2],
+                frame[off + c + 2],
+                frame[off - scan_w + c],
+                frame[off + scan_w + c],
+                frame[off + c - 1],
+                frame[off + c + 1],
+            )
+            if (v - min_nb) >= 34:
                 xs.append(c)
         if len(xs) < 6:
             continue
@@ -236,7 +241,7 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
     # Pass 2: refine exact glyph bounds at 640px across best visual frame and longest SRT cue midpoints
     probe_times = [best_t]
     if srt_windows:
-        for st_s, en_s, _ in sorted(srt_windows, key=lambda w: w[2], reverse=True)[:3]:
+        for st_s, en_s, _ in sorted(srt_windows, key=lambda w: w[2], reverse=True)[:5]:
             mid_t = round((st_s + en_s) / 2.0, 2)
             if all(abs(mid_t - pt) > 0.3 for pt in probe_times):
                 probe_times.append(mid_t)
