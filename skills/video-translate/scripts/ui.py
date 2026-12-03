@@ -830,7 +830,7 @@ def make_handler(workdir: Path):
             label = d.name
             if meta_p.exists():
                 try:
-                    label = json.loads(meta_p.read_text(encoding="utf-8")).get("name") or d.name
+                    label = json.loads(meta_p.read_text(encoding="utf-8-sig")).get("name") or d.name
                 except Exception:
                     pass
             mtime = vid.stat().st_mtime if vid else d.stat().st_mtime
@@ -957,7 +957,7 @@ def make_handler(workdir: Path):
                     meta_p = pdir / ".project.json"
                     if meta_p.exists():
                         try:
-                            payload["video"] = json.loads(meta_p.read_text(encoding="utf-8")).get("name") or vid.name
+                            payload["video"] = json.loads(meta_p.read_text(encoding="utf-8-sig")).get("name") or vid.name
                         except Exception:
                             payload["video"] = vid.name
                     else:
@@ -1080,7 +1080,7 @@ def make_handler(workdir: Path):
                 meta_p = pdir / ".project.json"
                 if meta_p.exists():
                     try:
-                        vname = json.loads(meta_p.read_text(encoding="utf-8")).get("name") or vname
+                        vname = json.loads(meta_p.read_text(encoding="utf-8-sig")).get("name") or vname
                     except Exception:
                         pass
                 self._send_json({"ok": True, "project": slug, "video": vname})
