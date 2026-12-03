@@ -17,7 +17,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
-from common import SrtEntry, ffmpeg_exe, format_srt, parse_srt
+from common import SrtEntry, ffmpeg_exe, format_srt, parse_srt, probe_video
 from translate_srt import check_gemini_keys, collect_gemini_keys, mask_key, parse_api_keys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -68,6 +68,152 @@ def slugify_name(name: str) -> str:
     ascii_str = norm.encode("ascii", "ignore").decode("ascii").lower()
     slug = re.sub(r"[^a-z0-9]+", "-", ascii_str).strip("-")
     return slug or f"video-{int(time.time())}"
+
+
+def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
+    """Scan lower half of video frames to find the timestamp and box of the widest bright subtitle."""
+    width, height, dur_s, _ = probe_video(video)
+    if dur_s <= 0:
+        return {"time_s": 2.0, "box": "0.05,0.75,0.90,0.14", "method": "default"}
+
+    y_frac = 0.55
+    h_frac = 0.43
+    scan_w = 320
+    scan_h = max(32, int(round((height * h_frac / max(1, width)) * scan_w)) & ~1)
+    fps = max(0.25, min(1.5, 65.0 / max(1.0, dur_s)))
+
+    vf = (
+        f"fps={fps:.4f},"
+        f"crop=w=iw:h=trunc(ih*{h_frac}/2)*2:x=0:y=trunc(ih*{y_frac}/2)*2,"
+        f"scale={scan_w}:{scan_h},format=gray"
+    )
+    proc = subprocess.run(
+        [ffmpeg_exe(), "-v", "error", "-i", str(video), "-vf", vf, "-f", "rawvideo", "pipe:1"],
+        capture_output=True,
+        check=False,
+    )
+    frame_bytes = scan_w * scan_h
+    raw = proc.stdout or b""
+    n_frames = len(raw) // frame_bytes if frame_bytes > 0 else 0
+
+    srt_windows: list[tuple[float, float, int]] = []
+    if src_srt and src_srt.exists():
+        try:
+            cues = parse_srt(src_srt.read_text(encoding="utf-8"))
+            for e in cues:
+                if (e.text or "").strip():
+                    srt_windows.append((e.start_ms / 1000.0, e.end_ms / 1000.0, len(e.text.strip())))
+        except Exception:
+            pass
+    max_cue_len = max((w[2] for w in srt_windows), default=0)
+
+    best_score = -1.0
+    best_t = min(2.0, dur_s * 0.5)
+    best_box = (0.05, 0.75, 0.90, 0.14)
+
+    for fi in range(n_frames):
+        t_s = (fi + 0.5) / fps
+        if t_s > dur_s:
+            break
+        frame = raw[fi * frame_bytes : (fi + 1) * frame_bytes]
+        row_spans: list[tuple[int, int, int, int]] = []
+        for r in range(1, scan_h - 1):
+            off = r * scan_w
+            xs: list[int] = []
+            for c in range(2, scan_w - 2):
+                v = frame[off + c]
+                if v < 185:
+                    continue
+                # Require sharp dark outline/contrast nearby so clouds/walls don't count as text
+                if (
+                    frame[off + c - 2] <= 115
+                    or frame[off + c + 2] <= 115
+                    or frame[off - scan_w + c] <= 115
+                    or frame[off + scan_w + c] <= 115
+                ):
+                    xs.append(c)
+            if len(xs) >= 6:
+                xs.sort()
+                # Cluster horizontal stroke pixels so stray background edges don't inflate subtitle width
+                runs: list[list[int]] = [[xs[0]]]
+                for c in xs[1:]:
+                    if c - runs[-1][-1] <= 14:
+                        runs[-1].append(c)
+                    else:
+                        runs.append([c])
+                # Merge clusters whose center/span belongs to the main subtitle group, dropping isolated small edge blobs
+                dense_runs = [rn for rn in runs if len(rn) >= 4 and (rn[-1] - rn[0]) >= 6]
+                if not dense_runs:
+                    continue
+                # Pick the widest / most centered contiguous cluster (or merge two adjacent words within 22px)
+                merged_runs: list[list[int]] = [list(dense_runs[0])]
+                for rn in dense_runs[1:]:
+                    if rn[0] - merged_runs[-1][-1] <= 20:
+                        merged_runs[-1].extend(rn)
+                    else:
+                        merged_runs.append(list(rn))
+                best_run = max(
+                    merged_runs,
+                    key=lambda rn: (rn[-1] - rn[0]) * (1.25 if abs(((rn[0] + rn[-1]) / (2.0 * scan_w)) - 0.5) <= 0.22 else 0.7),
+                )
+                lo, hi = best_run[0], best_run[-1]
+                span = hi - lo
+                if 16 <= span <= int(scan_w * 0.85):
+                    row_spans.append((r, lo, hi, len(best_run)))
+
+        if not row_spans:
+            continue
+
+        # Group contiguous text rows into subtitle bands
+        bands: list[list[tuple[int, int, int, int]]] = [[row_spans[0]]]
+        for item in row_spans[1:]:
+            if item[0] - bands[-1][-1][0] <= 3:
+                bands[-1].append(item)
+            else:
+                bands.append([item])
+
+        for band in bands:
+            r0, r1 = band[0][0], band[-1][0]
+            band_h = r1 - r0 + 1
+            if band_h < 3 or band_h > int(scan_h * 0.45):
+                continue
+            x0 = min(b[1] for b in band)
+            x1 = max(b[2] for b in band)
+            w_span = x1 - x0
+            total_px = sum(b[3] for b in band)
+            # Favor wide, bottom-centered subtitle bands
+            center_x = (x0 + x1) / (2.0 * scan_w)
+            center_bonus = 1.15 if 0.30 <= center_x <= 0.70 else 0.75
+            srt_bonus = 1.0
+            if max_cue_len > 0:
+                for st_s, en_s, clen in srt_windows:
+                    if st_s <= t_s <= en_s:
+                        srt_bonus = 1.0 + 0.35 * (clen / max_cue_len)
+                        break
+            score = w_span * center_bonus * srt_bonus + min(40.0, total_px * 0.15)
+            if score > best_score:
+                best_score = score
+                best_t = round(min(max(0.0, t_s), max(0.0, dur_s - 0.1)), 2)
+                bx = max(0.02, (x0 / scan_w) - 0.05)
+                bw = min(0.96 - bx, ((x1 - x0) / scan_w) + 0.10)
+                if 0.42 <= (bx + bw / 2.0) <= 0.58:
+                    half_w = min(0.48, max(0.50 - bx, (bx + bw) - 0.50))
+                    bx = max(0.02, 0.50 - half_w)
+                    bw = min(0.96 - bx, half_w * 2.0)
+                by = max(0.50, y_frac + (r0 / scan_h) * h_frac - 0.025)
+                bh = min(0.98 - by, ((r1 - r0 + 1) / scan_h) * h_frac + 0.05)
+                best_box = (round(bx, 2), round(by, 2), round(bw, 2), round(bh, 2))
+
+    if best_score < 0 and srt_windows:
+        longest_cue = max(srt_windows, key=lambda w: w[2])
+        best_t = round((longest_cue[0] + longest_cue[1]) / 2.0, 2)
+
+    return {
+        "time_s": round(best_t, 2),
+        "box": ",".join(f"{v:.2f}" for v in best_box),
+        "duration_s": round(dur_s, 2),
+        "detected": best_score >= 0,
+    }
 
 
 def check_gemini_cached(keys: list[str], model: str) -> tuple[bool, str]:
@@ -309,9 +455,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .pill { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: #09101f; color: var(--muted); border: 1px solid var(--border); white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 
-  .canvas-stage { flex: 1 1 0; background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 8px; display: flex; justify-content: center; align-items: center; min-height: 240px; }
-  .canvas-wrap { position: relative; display: flex; justify-content: center; align-items: center; max-width: 100%; max-height: 100%; border-radius: 6px; overflow: hidden; }
-  #frameCanvas { display: block; max-width: 100%; max-height: 380px; width: auto; height: auto; cursor: crosshair; }
+  .canvas-stage { flex: 1 1 0; background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 8px; display: flex; justify-content: center; align-items: center; min-height: 230px; }
+  .canvas-wrap { position: relative; display: inline-flex; justify-content: center; align-items: center; max-width: 100%; max-height: 100%; border-radius: 6px; overflow: hidden; }
+  #srcVideo { display: none; width: auto; height: auto; max-width: 100%; max-height: 330px; min-height: 0; flex: initial; border: none; border-radius: 0; background: #000; }
+  #frameCanvas { display: block; max-width: 100%; max-height: 330px; width: auto; height: auto; cursor: crosshair; }
+  #frameCanvas.overlay { position: absolute; inset: 0; width: 100%; height: 100%; max-height: none; }
+  .seek-bar { display: flex; align-items: center; gap: 8px; }
+  .seek-bar input[type="range"] { flex: 1; height: 6px; padding: 0; border: none; background: transparent; accent-color: var(--accent); cursor: pointer; }
   video { width: 100%; flex: 1 1 0; min-height: 210px; max-height: 290px; border-radius: 8px; background: #020617; border: 1px solid var(--border); }
 
   .srt-scroll { flex: 1 1 0; min-height: 280px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #09101f; }
@@ -390,13 +540,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div class="canvas-stage">
         <div class="canvas-wrap">
+          <video id="srcVideo" muted playsinline preload="metadata"></video>
           <canvas id="frameCanvas" width="640" height="360"></canvas>
         </div>
       </div>
 
+      <div class="seek-bar">
+        <button id="srcPlayBtn" class="secondary" type="button" onclick="toggleSrcPlay()" style="width:36px;padding:0;">▶</button>
+        <input type="range" id="srcSeek" min="0" max="100" step="0.05" value="0" />
+        <span id="srcTimeLabel" class="pill">00:00 / 00:00</span>
+        <button id="detectLongestBtn" class="secondary" type="button" onclick="detectLongestSub()">Tìm sub dài nhất</button>
+      </div>
+
       <div class="form-4">
         <label>Giây mẫu
-          <input type="number" id="frameTime" value="2.0" step="0.5" min="0" />
+          <input type="number" id="frameTime" value="2.0" step="0.1" min="0" />
         </label>
         <label>Kiểu che
           <select id="maskMode">
@@ -410,7 +568,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label>Tọa độ (x, y, w, h)
           <input type="text" id="maskBox" value="0.05,0.75,0.90,0.14" />
         </label>
-        <button class="secondary" onclick="loadFrame()">Lấy ảnh</button>
+        <button class="secondary" onclick="loadFrame()">Tới giây</button>
       </div>
     </div>
 
@@ -621,17 +779,119 @@ function parseBox() {
   return parts.length === 4 && parts.every(n => !isNaN(n)) ? parts : [0.05, 0.75, 0.9, 0.14];
 }
 
+let activeVideoRel = '';
+let srcVideoReady = false;
+const srcVid = document.getElementById('srcVideo');
+
 function redrawFrame() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (frameImg.complete && frameImg.naturalWidth) {
+  if (!srcVideoReady && frameImg.complete && frameImg.naturalWidth) {
     ctx.drawImage(frameImg, 0, 0, canvas.width, canvas.height);
   }
   const [nx, ny, nw, nh] = curRect || parseBox();
   ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2;
+  ctx.lineWidth = Math.max(2, Math.round(canvas.width / 280));
   ctx.fillStyle = 'rgba(56,189,248,0.22)';
   ctx.fillRect(nx * canvas.width, ny * canvas.height, nw * canvas.width, nh * canvas.height);
   ctx.strokeRect(nx * canvas.width, ny * canvas.height, nw * canvas.width, nh * canvas.height);
+}
+
+function updateSeekUi(t, dur) {
+  const safeDur = Math.max(0, Number(dur || 0));
+  const safeT = Math.max(0, Math.min(safeDur || 99999, Number(t || 0)));
+  const seekEl = document.getElementById('srcSeek');
+  if (safeDur > 0) seekEl.max = safeDur.toFixed(2);
+  seekEl.value = safeT.toFixed(2);
+  document.getElementById('srcTimeLabel').textContent = fmtDuration(safeT) + ' / ' + fmtDuration(safeDur);
+}
+
+function setSourceVideo(videoRel) {
+  activeVideoRel = videoRel || '';
+  srcVideoReady = false;
+  document.getElementById('srcPlayBtn').textContent = '▶';
+  if (!activeVideoRel) {
+    srcVid.pause();
+    srcVid.removeAttribute('src');
+    srcVid.style.display = 'none';
+    canvas.classList.remove('overlay');
+    updateSeekUi(0, 0);
+    redrawFrame();
+    return;
+  }
+  srcVid.src = '/media/' + encodeURIComponent(activeVideoRel) + '?_=' + Date.now();
+  srcVid.load();
+}
+
+srcVid.addEventListener('loadedmetadata', () => {
+  srcVideoReady = true;
+  srcVid.style.display = 'block';
+  canvas.classList.add('overlay');
+  canvas.width = srcVid.videoWidth || 640;
+  canvas.height = srcVid.videoHeight || 360;
+  const initT = Math.min(Math.max(0, Number(document.getElementById('frameTime').value || 2)), Math.max(0, (srcVid.duration || 2) - 0.05));
+  srcVid.currentTime = initT;
+  updateSeekUi(initT, srcVid.duration);
+  redrawFrame();
+});
+srcVid.addEventListener('error', () => {
+  srcVideoReady = false;
+  srcVid.style.display = 'none';
+  canvas.classList.remove('overlay');
+  loadFrameFallback();
+});
+srcVid.addEventListener('timeupdate', () => {
+  if (!srcVideoReady) return;
+  const t = srcVid.currentTime || 0;
+  updateSeekUi(t, srcVid.duration || 0);
+  document.getElementById('frameTime').value = t.toFixed(1);
+});
+srcVid.addEventListener('play', () => { document.getElementById('srcPlayBtn').textContent = '⏸'; });
+srcVid.addEventListener('pause', () => { document.getElementById('srcPlayBtn').textContent = '▶'; });
+
+document.getElementById('srcSeek').addEventListener('input', e => {
+  const t = Number(e.target.value || 0);
+  document.getElementById('frameTime').value = t.toFixed(1);
+  if (srcVideoReady) {
+    srcVid.pause();
+    srcVid.currentTime = t;
+    updateSeekUi(t, srcVid.duration || 0);
+  }
+});
+document.getElementById('srcSeek').addEventListener('change', () => {
+  if (!srcVideoReady) loadFrameFallback();
+});
+document.getElementById('maskBox').addEventListener('input', () => redrawFrame());
+
+function toggleSrcPlay() {
+  if (!srcVideoReady) return;
+  if (srcVid.paused) srcVid.play(); else srcVid.pause();
+}
+
+async function detectLongestSub() {
+  if (!activeProject) return alert('Chưa có video nào.');
+  const btn = document.getElementById('detectLongestBtn');
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Đang dò...';
+  try {
+    const data = await postJson('/api/detect_longest_sub', {});
+    if (data && data.ok) {
+      const t = Number(data.time_s || 0);
+      document.getElementById('frameTime').value = t.toFixed(1);
+      if (data.box) document.getElementById('maskBox').value = data.box;
+      if (srcVideoReady) {
+        srcVid.pause();
+        srcVid.currentTime = t;
+        updateSeekUi(t, srcVid.duration || data.duration_s || 0);
+      } else {
+        loadFrameFallback();
+      }
+      redrawFrame();
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
 }
 
 canvas.addEventListener('mousedown', e => {
@@ -666,7 +926,7 @@ async function uploadVideo() {
   document.getElementById('fileInput').value = '';
   syncProjectsDropdown(data.projects || [], activeProject);
   document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
-  loadFrame();
+  setSourceVideo(data.video_rel || '');
   loadSrts();
   clearOutputPlayer();
 }
@@ -705,7 +965,7 @@ async function switchProject() {
     document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
     lastOut = '';
     clearOutputPlayer();
-    loadFrame();
+    setSourceVideo(data.video_rel || '');
     loadSrts();
   }
 }
@@ -721,7 +981,8 @@ async function deleteCurrentProject() {
     document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
     lastOut = '';
     clearOutputPlayer();
-    if (activeProject) loadFrame(); else ctx.clearRect(0, 0, canvas.width, canvas.height);
+    setSourceVideo(data.video_rel || '');
+    if (!data.video_rel) ctx.clearRect(0, 0, canvas.width, canvas.height);
     loadSrts();
   }
 }
@@ -735,7 +996,7 @@ function clearOutputPlayer() {
   document.getElementById('outLink').textContent = '';
 }
 
-async function loadFrame() {
+async function loadFrameFallback() {
   if (!activeProject) return;
   const t = document.getElementById('frameTime').value || '2.0';
   frameImg.onload = () => {
@@ -745,6 +1006,19 @@ async function loadFrame() {
     redrawFrame();
   };
   frameImg.src = '/api/frame?t=' + encodeURIComponent(t) + '&p=' + encodeURIComponent(activeProject) + '&_=' + Date.now();
+}
+
+async function loadFrame() {
+  if (!activeProject) return;
+  const t = Math.max(0, Number(document.getElementById('frameTime').value || 0));
+  if (srcVideoReady) {
+    srcVid.pause();
+    srcVid.currentTime = Math.min(t, Math.max(0, (srcVid.duration || t) - 0.05));
+    updateSeekUi(t, srcVid.duration || 0);
+    redrawFrame();
+  } else {
+    loadFrameFallback();
+  }
 }
 
 async function postJson(url, body) {
@@ -1060,11 +1334,12 @@ setInterval(async () => {
     if (st.project && st.project !== activeProject) {
       activeProject = st.project;
       document.getElementById('videoPathPill').textContent = st.video || st.project;
-      loadFrame();
+      setSourceVideo(st.video_rel || '');
       loadSrts();
     } else if (!st.project && activeProject) {
       activeProject = '';
       document.getElementById('videoPathPill').textContent = 'Chưa có video';
+      setSourceVideo('');
     }
 
     if (st.srt_ts && st.srt_ts !== lastSrtTs) {
@@ -1287,7 +1562,9 @@ def make_handler(workdir: Path):
                 payload["projects"] = projects
                 payload["project"] = current["slug"]
                 payload["video"] = ""
+                payload["video_rel"] = ""
                 if pdir and vid:
+                    payload["video_rel"] = f"{pdir.name}/{vid.name}"
                     meta_p = pdir / ".project.json"
                     if meta_p.exists():
                         try:
@@ -1352,16 +1629,46 @@ def make_handler(workdir: Path):
                     self.send_error(404)
                     return
                 ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-                data = target.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(data)))
+                fsize = target.stat().st_size
                 qs = urllib.parse.parse_qs(parsed.query)
+                range_hdr = self.headers.get("Range")
+                start, end = 0, max(0, fsize - 1)
+                status_code = 200
+                if range_hdr and fsize > 0:
+                    rm = re.match(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+                    if rm:
+                        s_raw, e_raw = rm.group(1), rm.group(2)
+                        if s_raw:
+                            start = min(int(s_raw), fsize - 1)
+                            end = min(int(e_raw), fsize - 1) if e_raw else fsize - 1
+                        elif e_raw:
+                            suffix = min(int(e_raw), fsize)
+                            start = max(0, fsize - suffix)
+                            end = fsize - 1
+                        if end >= start:
+                            status_code = 206
+
+                send_len = (end - start + 1) if fsize > 0 else 0
+                self.send_response(status_code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(send_len))
+                if status_code == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{fsize}")
                 if qs.get("download", ["0"])[0] == "1":
                     self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
                 self.end_headers()
-                self.wfile.write(data)
+                if send_len > 0:
+                    with open(target, "rb") as fp:
+                        fp.seek(start)
+                        rem = send_len
+                        while rem > 0:
+                            chunk = fp.read(min(65536, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
                 return
 
             self.send_error(404)
@@ -1397,7 +1704,7 @@ def make_handler(workdir: Path):
                     JOB_STATE["last_output_ts"] = 0
                     if not JOB_STATE["running"]:
                         JOB_STATE["steps"] = empty_steps()
-                self._send_json({"ok": True, "project": slug, "video": orig_name, "projects": list_projects()})
+                self._send_json({"ok": True, "project": slug, "video": orig_name, "video_rel": f"{slug}/{dest.name}", "projects": list_projects()})
                 return
 
             body = self._read_json()
@@ -1416,13 +1723,14 @@ def make_handler(workdir: Path):
                         JOB_STATE["steps"] = empty_steps()
                 vid = find_project_video(pdir)
                 vname = vid.name if vid else slug
+                vrel = f"{slug}/{vid.name}" if vid else ""
                 meta_p = pdir / ".project.json"
                 if meta_p.exists():
                     try:
                         vname = json.loads(meta_p.read_text(encoding="utf-8-sig")).get("name") or vname
                     except Exception:
                         pass
-                self._send_json({"ok": True, "project": slug, "video": vname})
+                self._send_json({"ok": True, "project": slug, "video": vname, "video_rel": vrel})
                 return
 
             if parsed.path == "/api/delete_project":
@@ -1442,7 +1750,9 @@ def make_handler(workdir: Path):
                     else:
                         JOB_STATE["last_output"] = ""
                         JOB_STATE["last_output_ts"] = 0
-                self._send_json({"ok": True, "project": current["slug"], "projects": projects, "video": projects[0]["name"] if projects else ""})
+                next_vid = find_project_video(workdir / current["slug"]) if current["slug"] else None
+                next_rel = f"{current['slug']}/{next_vid.name}" if (current["slug"] and next_vid) else ""
+                self._send_json({"ok": True, "project": current["slug"], "projects": projects, "video": projects[0]["name"] if projects else "", "video_rel": next_rel})
                 return
 
             if parsed.path == "/api/upload_env":
@@ -1591,6 +1901,14 @@ def make_handler(workdir: Path):
                 return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
 
             vid = find_project_video(pdir)
+            if parsed.path == "/api/detect_longest_sub":
+                if not vid or not vid.exists():
+                    self._send_json({"error": "Chưa có file video trong thư mục này."}, status=400)
+                    return
+                res = detect_longest_subtitle(vid, pdir / "source.srt")
+                self._send_json({"ok": True, **res})
+                return
+
             if parsed.path == "/api/dub_audio":
                 ok, msg, step = build_export_step("audio", body, pdir, vid)
                 if not ok or not step:
