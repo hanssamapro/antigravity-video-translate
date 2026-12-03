@@ -1,44 +1,109 @@
-# Antigravity Skill: Video Translate & Dubbing (`video-translate`)
+# Video Translate Studio (`antigravity-video-translate`)
 
-Plugin cho **Google Antigravity** giúp dịch phim / video ngắn (đặc biệt là phim AI Trung Quốc, Douyin, TikTok, YouTube Shorts) sang tiếng Việt theo **cả 3 hướng** với mức tốn token cực thấp (mọi khâu xử lý âm thanh, Whisper, TTS và FFmpeg đều chạy local trên máy của bạn).
-
----
-
-## Các chế độ hỗ trợ
-
-1. **Hướng 1 — VietSub (Phụ đề tiếng Việt đẹp):**
-   - Dùng `faster-whisper` chạy local (CPU hoặc GPU CUDA) tách lời thoại gốc thành `.srt` (**0 token**).
-   - Dịch `.srt` sang tiếng Việt (do Antigravity dịch mượt theo văn phong phim — chỉ tốn vài nghìn token cho toàn bộ thoại — hoặc chạy chế độ **0 token** qua `translate_srt.py`).
-   - Burn phụ đề `.ass` sắc nét (hỗ trợ cả video dọc 9:16 và ngang 16:9).
-2. **Hướng 2 — Che/làm mờ phụ đề cứng gốc (Hardsub Masking):**
-   - `preview_mask.py` xuất 1 ảnh khung hình có lưới tọa độ `%` để căn chính xác dải chữ Trung trên màn hình.
-   - `render_sub.py` hỗ trợ làm mờ (`--mask-mode blur`) hoặc phủ nền (`--mask-mode box`) trước khi chèn VietSub mới lên trên.
-3. **Hướng 3 — Thuyết minh / Lồng tiếng Việt (`dub.py`):**
-   - Tạo giọng đọc tiếng Việt miễn phí bằng `edge-tts` (`vi-VN-NamMinhNeural`, `vi-VN-HoaiMyNeural`).
-   - Tự điều chỉnh tốc độ (`atempo`) từng câu khớp khít với timestamp `.srt`.
-   - Giữ lại âm thanh nền/SFX gốc (chế độ nhẹ bằng **auto-ducking**, hoặc tách hẳn vocal/BGM bằng **`demucs`** nếu máy khỏe có GPU), tùy chọn gắn kèm VietSub (`--with-sub`).
+Bộ công cụ **tách thoại, dịch phụ đề theo ngữ cảnh AI, làm mờ phụ đề gốc và lồng tiếng Việt / xuất audio cho CapCut**, chạy hoàn toàn trên máy của bạn với giao diện **Web UI 2×2** trực quan và hỗ trợ tích hợp làm plugin cho **Google Antigravity**.
 
 ---
 
-## Cài đặt trên máy ở nhà (Windows)
+## Tính năng nổi bật
+
+- **Giao diện Web UI trực quan (`Mo_Giao_Dien.bat`)**
+  - Bố cục lưới **2×2 cân đối**: chọn/upload video, kéo chuột khoanh vùng che chữ gốc trực tiếp trên khung hình, sửa phụ đề `vi.srt` inline, xem trước video/audio và theo dõi tiến trình realtime.
+  - **Workspace độc lập theo từng video**: mỗi video tự tạo thư mục riêng trong `workspace/`, chuyển đổi qua lại hoặc xóa từng project dễ dàng mà không ghi đè lẫn nhau.
+- **Tách thoại offline bằng `faster-whisper`**
+  - Hỗ trợ CPU hoặc GPU NVIDIA (`cuda`), chọn linh hoạt model (`tiny`, `small`, `medium`, `large-v3`) và ngôn ngữ nguồn (`zh`, `en`, `ja`, `ko`, tự động).
+  - Xử lý giải mã âm thanh 16kHz WAV trực tiếp qua FFmpeg để tương thích ổn định trên Windows và các bản PyAV mới.
+- **Dịch phụ đề AI đọc hiểu toàn bộ ngữ cảnh**
+  - Hỗ trợ **Gemini API**, **Google Dịch**, **Ollama (Local)** (và OpenAI-compatible qua CLI).
+  - Chế độ mặc định **Tự động theo ngữ cảnh SRT gốc (`--genre auto`)**: đọc trước toàn bộ mạch thoại để xác định thể loại, thuật ngữ và cách xưng hô thống nhất từ đầu đến cuối, kết hợp **Prompt riêng (`--custom-prompt`)** ưu tiên cao nhất hoặc chọn preset nhanh.
+  - **Xoay vòng nhiều Gemini API Key (`.env` / `.txt` / `.json`)**: nạp file `.env` chứa nhiều key trực tiếp trên Web UI, tự chuyển key khi gặp `HTTP 429`/nghẽn mạng và tự hạ sang `gemini-3.5-flash-lite` khi model Pro bị `limit: 0` trên key miễn phí hoặc `503` quá tải.
+- **3 chế độ xuất thành phẩm**
+  1. **VietSub MP4**: che/làm mờ phụ đề cứng gốc (`blur` / `box`) và burn phụ đề `.ass` sắc nét (hỗ trợ cả video dọc 9:16 và ngang 16:9).
+  2. **Lồng tiếng MP4**: tạo giọng đọc tiếng Việt bằng `edge-tts` (`vi-VN-NamMinhNeural`, `vi-VN-HoaiMyNeural`), cắt khoảng lặng dư, tự điều chỉnh tốc độ khớp từng mốc thời gian `.srt`, giữ nhạc nền (auto-ducking hoặc tách lời bằng `demucs`) và tùy chọn gắn kèm VietSub.
+  3. **Chỉ xuất Audio MP3 (`--audio-only`)**: xuất riêng track giọng lồng tiếng `.mp3` khớp sẵn timeline để tự ghép nhạc và dựng hậu kỳ trong **CapCut / Premiere**.
+
+---
+
+## Cài đặt & Chạy nhanh (Windows)
+
+### 1. Clone repo & cài thư viện
 
 ```powershell
-git clone https://github.com/hanssamapro/antigravity-video-translate.git "$env:USERPROFILE\.gemini\config\plugins\video-translate"
-python "$env:USERPROFILE\.gemini\config\plugins\video-translate\skills\video-translate\scripts\doctor.py"
+git clone https://github.com/hanssamapro/antigravity-video-translate.git
+cd antigravity-video-translate
+python skills\video-translate\scripts\doctor.py
 ```
 
-### Mở giao diện Web UI cục bộ (kéo chuột khoanh vùng che chữ & sửa SRT trực tiếp)
+Nếu muốn cài thêm **`yt-dlp`** (tải video từ URL) và **`demucs`** (tách giọng khỏi nhạc nền):
+
 ```powershell
-python "$env:USERPROFILE\.gemini\config\plugins\video-translate\skills\video-translate\scripts\ui.py" --workdir .
+python skills\video-translate\scripts\doctor.py --full
 ```
 
-Nếu máy ở nhà có **card NVIDIA (GPU)** muốn chạy `faster-whisper` siêu nhanh và tách nhạc nền bằng `demucs`:
+> **Lưu ý:** Cần cài sẵn **Python 3.10+** và **`ffmpeg`** trong `PATH`. Nếu dùng làm plugin cho Antigravity, clone trực tiếp vào `"$env:USERPROFILE\.gemini\config\plugins\video-translate"`.
+
+### 2. Mở Web UI
+
+Nhấp đúp **`Mo_Giao_Dien.bat`** (hoặc chạy lệnh):
+
 ```powershell
-python "$env:USERPROFILE\.gemini\config\plugins\video-translate\skills\video-translate\scripts\doctor.py" --full
+python skills\video-translate\scripts\ui.py --workdir workspace --port 8765
+```
+
+Trình duyệt sẽ tự mở tại `http://127.0.0.1:8765`.
+
+---
+
+## Quy trình sử dụng nhanh trên Web UI
+
+1. **01 · Video nguồn & Vùng che chữ**: Tải video lên, bấm **Lấy ảnh** ở giây có chữ gốc rồi kéo chuột trực tiếp trên ảnh để khoanh vùng cần làm mờ (`Làm mờ (Blur)` hoặc `Hộp tối (Box)`).
+2. **02 · Tách thoại & Dịch phụ đề**:
+   - Chọn ngôn ngữ gốc + model Whisper → **Tách thoại** để sinh `source.srt`.
+   - Chọn **Gemini API** (dán key hoặc bấm **Nạp `.env`** nếu có nhiều key), chọn **Văn phong** (`Tự động` hoặc preset) / nhập **Prompt riêng** → **Dịch phụ đề**.
+3. **03 · Phụ đề (`vi.srt`)**: Chỉnh sửa trực tiếp câu tiếng Việt nếu cần rồi bấm **Lưu**.
+4. **04 · Xuất thành phẩm & Kết quả**: Chọn giọng đọc, tốc độ, tùy chọn tách nhạc nền / kèm VietSub rồi bấm **VietSub MP4**, **Lồng tiếng MP4**, hoặc **Audio MP3**.
+
+---
+
+## Dùng qua CLI (Tự động hóa / Script)
+
+```powershell
+# 1. Tách thoại từ video
+python skills/video-translate/scripts/transcribe.py input.mp4 --output work/source.srt --model small --lang zh
+
+# 2. Dịch SRT theo ngữ cảnh tự động + prompt riêng (hỗ trợ file .env nhiều key)
+python skills/video-translate/scripts/translate_srt.py work/source.srt --output work/vi.srt --backend gemini --model gemini-3.5-flash-lite --env-file keys.env --genre auto --custom-prompt "Giữ thuật ngữ chuẩn, xưng hô tự nhiên"
+
+# 3A. Xuất video VietSub có làm mờ phụ đề gốc
+python skills/video-translate/scripts/render_sub.py input.mp4 work/vi.srt --output work/vietsub.mp4 --mask-mode blur --mask-box 0.05,0.75,0.90,0.14
+
+# 3B. Xuất video lồng tiếng (kèm VietSub + giữ nhạc nền)
+python skills/video-translate/scripts/dub.py input.mp4 work/vi.srt --output work/dubbed.mp4 --voice vi-VN-NamMinhNeural --with-sub
+
+# 3C. Chỉ xuất file audio lồng tiếng (.mp3) để hậu kỳ CapCut
+python skills/video-translate/scripts/dub.py - work/vi.srt --audio-only --output work/dubbed_voice.mp3 --voice vi-VN-NamMinhNeural
 ```
 
 ---
 
-## Tham khảo thêm app GUI mạnh hơn nếu cần chạy hàng loạt
-- **[`jianchang512/pyvideotrans`](https://github.com/jianchang512/pyvideotrans)** — Phần mềm Windows GUI chuyên dịch & lồng tiếng đa vai.
-- **[`krillinai/OpenCreator`](https://github.com/krillinai/OpenCreator)** — Công cụ dịch/lồng tiếng hỗ trợ tốt video dọc & ngang.
+## Cấu trúc dự án
+
+```text
+├── Mo_Giao_Dien.bat              # Khởi động nhanh Web UI trên Windows (port 8765)
+├── plugin.json                   # Metadata plugin cho Google Antigravity
+├── .gitignore                    # Chặn workspace/, *.mp4, *.srt, .env, .gemini_keys.json
+└── skills/video-translate/
+    ├── SKILL.md                  # Hướng dẫn pipeline cho Antigravity Agent
+    ├── references/               # Tài liệu tham khảo styling ASS & prompt dịch
+    └── scripts/
+        ├── ui.py                 # Web UI Server (HTTP + giao diện 2×2)
+        ├── doctor.py             # Kiểm tra & cài dependencies
+        ├── fetch.py              # Tải video từ link (yt-dlp)
+        ├── transcribe.py         # Tách thoại local (faster-whisper)
+        ├── translate_srt.py      # Dịch SRT (Gemini multi-key, Google, Ollama, OpenAI)
+        ├── preview_mask.py       # Xuất ảnh khung hình kiểm tra vùng che hardsub
+        ├── render_sub.py         # Làm mờ hardsub + burn VietSub (.ass)
+        ├── dub.py                # Lồng tiếng Edge-TTS + FFmpeg / xuất MP3 audio-only
+        └── common.py             # Tiện ích SRT, ASS, FFmpeg, UTF-8 stdio
+```
+
+> **Bảo mật khi chia sẻ:** Thư mục `workspace/`, các file `.env`, `.gemini_key`, `.gemini_keys.json`, video và phụ đề đều đã được loại trừ trong `.gitignore` để không bao giờ lộ API key cá nhân khi đẩy code lên Git.
