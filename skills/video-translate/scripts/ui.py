@@ -253,22 +253,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <h1>Video Translate Studio <span class="pill" id="statusPill">Sẵn sàng</span></h1>
   </div>
 
-  <div id="progressCard" class="progress-card">
-    <div class="progress-head">
-      <div class="progress-left">
-        <span class="status-dot"></span>
-        <span id="progressTitle">Sẵn sàng</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span id="progressTimer" class="pill">00:00</span>
-        <span id="progressPct" class="pill">0%</span>
-      </div>
-    </div>
-    <div class="progress-track">
-      <div id="progressFill" class="progress-fill"></div>
-    </div>
-  </div>
-
   <div class="grid">
     <!-- HÀNG 1 TRÁI: VIDEO & VÙNG CHE -->
     <div class="card">
@@ -466,13 +450,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- HÀNG 3: LOG FULL WIDTH -->
-    <div class="card full">
-      <div class="card-head">
-        <h2 class="card-title"><span class="step-tag">LOG</span> Nhật ký</h2>
+  </div>
+
+  <div id="progressCard" class="progress-card">
+    <div class="progress-head">
+      <div class="progress-left">
+        <span class="status-dot"></span>
+        <span id="progressTitle">Sẵn sàng</span>
       </div>
-      <pre id="logs">Chưa có tác vụ nào.</pre>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span id="progressTimer" class="pill">00:00</span>
+        <span id="progressPct" class="pill">0%</span>
+      </div>
     </div>
+    <div class="progress-track">
+      <div id="progressFill" class="progress-fill"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title"><span class="step-tag">LOG</span> Nhật ký</h2>
+    </div>
+    <pre id="logs">Chưa có tác vụ nào.</pre>
   </div>
 </div>
 
