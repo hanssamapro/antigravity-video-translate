@@ -6,9 +6,10 @@ Bộ công cụ **tách thoại, dịch phụ đề theo ngữ cảnh AI, làm m
 
 ## Tính năng nổi bật
 
-- **Giao diện Web UI trực quan (`Mo_Giao_Dien.bat`)**
-  - Bố cục lưới **2×2 cân đối**: chọn/upload video, kéo chuột khoanh vùng che chữ gốc trực tiếp trên khung hình, sửa phụ đề `vi.srt` inline, xem trước video/audio và theo dõi tiến trình realtime.
-  - **Workspace độc lập theo từng video**: mỗi video tự tạo thư mục riêng trong `workspace/`, chuyển đổi qua lại hoặc xóa từng project dễ dàng mà không ghi đè lẫn nhau.
+- **Giao diện Web UI trực quan (`VideoTranslate.bat`)**
+  - Bố cục lưới **2×2 cân đối**: phát & tua trực tiếp video nguồn (HTTP Range streaming), kéo chuột khoanh vùng che chữ gốc ngay trên video overlay hoặc bấm **Tìm & khoanh sub** để tự động dò khung hình có phụ đề dài/cao nhất (gồm cả sub xuống 2 dòng) và tự khoanh vùng với padding đều 4 hướng.
+  - Sửa phụ đề `vi.srt` inline (tự đồng bộ hoặc bấm **Cập nhật vi.srt** trước khi render), xem trước video/audio thành phẩm và theo dõi tiến trình + log riêng cho từng bước.
+  - **Workspace độc lập theo từng video & hỗ trợ xuất đè**: mỗi video tự tạo thư mục riêng trong `workspace/`, dễ chuyển đổi hoặc render lại đè lên file cũ (`vi.srt`, `vietsub.mp4`, `dubbed.mp4`) mà không sinh rác hay cache trình duyệt cũ.
 - **Tách thoại offline bằng `faster-whisper`**
   - Hỗ trợ CPU hoặc GPU NVIDIA (`cuda`), chọn linh hoạt model (`tiny`, `small`, `medium`, `large-v3`) và ngôn ngữ nguồn (`zh`, `en`, `ja`, `ko`, tự động).
   - Xử lý giải mã âm thanh 16kHz WAV trực tiếp qua FFmpeg để tương thích ổn định trên Windows và các bản PyAV mới.
@@ -17,7 +18,7 @@ Bộ công cụ **tách thoại, dịch phụ đề theo ngữ cảnh AI, làm m
   - Chế độ mặc định **Tự động theo ngữ cảnh SRT gốc (`--genre auto`)**: đọc trước toàn bộ mạch thoại để xác định thể loại, thuật ngữ và cách xưng hô thống nhất từ đầu đến cuối, kết hợp **Prompt riêng (`--custom-prompt`)** ưu tiên cao nhất hoặc chọn preset nhanh.
   - **Xoay vòng nhiều Gemini API Key (`.env` / `.txt` / `.json`)**: nạp file `.env` chứa nhiều key trực tiếp trên Web UI, tự chuyển key khi gặp `HTTP 429`/nghẽn mạng và tự hạ sang `gemini-3.5-flash-lite` khi model Pro bị `limit: 0` trên key miễn phí hoặc `503` quá tải.
 - **3 chế độ xuất thành phẩm**
-  1. **VietSub MP4**: che/làm mờ phụ đề cứng gốc (`blur` / `box`) và burn phụ đề `.ass` sắc nét (hỗ trợ cả video dọc 9:16 và ngang 16:9).
+  1. **VietSub MP4**: làm mờ/che phụ đề cứng gốc (`blur` / `box` — mặc định chỉ bật mask đúng theo mốc thời gian các câu `.srt`) và burn phụ đề `.ass` sắc nét (hỗ trợ cả video dọc 9:16 và ngang 16:9).
   2. **Lồng tiếng MP4**: tạo giọng đọc tiếng Việt bằng `edge-tts` (`vi-VN-NamMinhNeural`, `vi-VN-HoaiMyNeural`), cắt khoảng lặng dư, tự điều chỉnh tốc độ khớp từng mốc thời gian `.srt`, giữ nhạc nền (auto-ducking hoặc tách lời bằng `demucs`) và tùy chọn gắn kèm VietSub.
   3. **Chỉ xuất Audio MP3 (`--audio-only`)**: xuất riêng track giọng lồng tiếng `.mp3` khớp sẵn timeline để tự ghép nhạc và dựng hậu kỳ trong **CapCut / Premiere**.
 
@@ -57,12 +58,12 @@ Trình duyệt sẽ tự mở tại `http://127.0.0.1:8765`.
 
 > **Chế độ 1 chạm (`▶ Chạy tất cả`):** Chọn đầu ra mong muốn ở góc trên bên phải (`Lồng tiếng MP4` / `VietSub MP4` / `Audio MP3`) rồi bấm **`▶ Chạy tất cả`** để tự động chạy nối tiếp từ **Tách thoại → Dịch phụ đề → Xuất thành phẩm**. Mỗi box bước đều có thanh tiến trình và khung log riêng để theo dõi trực tiếp.
 
-1. **01 · Video nguồn & Vùng che chữ**: Tải video lên, bấm **Lấy ảnh** ở giây có chữ gốc rồi kéo chuột trực tiếp trên ảnh để khoanh vùng cần làm mờ (`Làm mờ (Blur)` hoặc `Hộp tối (Box)`).
+1. **01 · Video nguồn & Vùng che chữ**: Tải video lên (hệ thống tự dò & khoanh sẵn vùng sub) hoặc tua trực tiếp trên trình phát video, bấm **Tìm & khoanh sub** hay kéo chuột trên overlay để chỉnh khung (`Làm mờ (Blur)` / `Hộp tối (Box)`).
 2. **02 · Tách thoại & Dịch phụ đề**:
    - Chọn ngôn ngữ gốc + model Whisper → **Tách thoại** để sinh `source.srt`.
-   - Chọn **Gemini API** (dán key hoặc bấm **Nạp `.env`** nếu có nhiều key), chọn **Văn phong** (`Tự động` hoặc preset) / nhập **Prompt riêng** → **Dịch phụ đề**.
-3. **03 · Phụ đề (`vi.srt`)**: Chỉnh sửa trực tiếp câu tiếng Việt nếu cần rồi bấm **Lưu**.
-4. **04 · Xuất thành phẩm & Kết quả**: Chọn giọng đọc, tốc độ, tùy chọn tách nhạc nền / kèm VietSub rồi bấm **VietSub MP4**, **Lồng tiếng MP4**, hoặc **Audio MP3**.
+   - Chọn **Gemini API** (dán key hoặc bấm **Nạp `.env`** nếu có nhiều key), chọn **Văn phong** (`Tự động` hoặc preset) / nhập **Prompt riêng** → **Dịch phụ đề** (hoặc **↻ Dịch lại & Xuất** ở thanh trên cùng để chạy đè bản dịch và thành phẩm cũ).
+3. **03 · Phụ đề (`vi.srt`)**: Chỉnh sửa trực tiếp câu tiếng Việt nếu cần rồi bấm **Cập nhật vi.srt** (Web UI cũng tự đồng bộ bản sửa trước khi render).
+4. **04 · Xuất thành phẩm & Kết quả**: Chọn giọng đọc, tốc độ, tùy chọn tách nhạc nền / kèm VietSub rồi bấm **VietSub MP4**, **Lồng tiếng MP4**, hoặc **Audio MP3** (tự động ghi đè thành phẩm mới nhất của project).
 
 ---
 
