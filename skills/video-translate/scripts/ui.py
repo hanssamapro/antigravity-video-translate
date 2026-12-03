@@ -361,7 +361,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="sub">Đầu ra: VietSub MP4</option>
         <option value="audio">Đầu ra: Audio MP3</option>
       </select>
-      <button class="run-all-btn" data-job-btn="1" onclick="runAll()">▶ Chạy tất cả</button>
+      <button class="secondary" data-job-btn="1" onclick="runAll('translate')">↻ Dịch lại &amp; Xuất</button>
+      <button class="run-all-btn" data-job-btn="1" onclick="runAll('transcribe')">▶ Chạy tất cả</button>
     </div>
   </div>
 
@@ -874,12 +875,13 @@ function runDubAudio() {
   });
 }
 
-function runAll() {
+function runAll(fromStep = 'transcribe') {
   const b = document.getElementById('trBackend').value;
   const model = b === 'gemini'
     ? document.getElementById('geminiModel').value
     : document.getElementById('ollamaModel').value;
   postJson('/api/run_all', {
+    fromStep,
     outputMode: document.getElementById('runAllMode').value,
     lang: document.getElementById('srcLang').value,
     whisperModel: document.getElementById('whisperModel').value,
@@ -1037,11 +1039,13 @@ setInterval(async () => {
           vidEl.style.display = 'none';
           audEl.style.display = 'block';
           audEl.src = mediaUrl;
+          audEl.load();
         } else {
           audEl.pause();
           audEl.style.display = 'none';
           vidEl.style.display = 'block';
           vidEl.src = mediaUrl;
+          vidEl.load();
         }
         dlEl.href = '/media/' + encodeURIComponent(st.last_output) + '?download=1';
         dlEl.style.display = 'inline-block';
@@ -1561,16 +1565,29 @@ def make_handler(workdir: Path):
                 mode = (body.get("outputMode") or "dub").strip()
                 if mode not in ("dub", "sub", "audio"):
                     mode = "dub"
-                s1 = build_transcribe_step(body, pdir, vid)
-                ok2, msg2, s2 = build_translate_step(body, pdir, skip_src_check=True)
-                if not ok2 or not s2:
-                    self._send_json({"error": msg2}, status=400)
-                    return
+                from_step = (body.get("fromStep") or "transcribe").strip()
+                steps_to_run: list[dict] = []
+                if from_step == "translate":
+                    ok2, msg2, s2 = build_translate_step(body, pdir, skip_src_check=False)
+                    if not ok2 or not s2:
+                        self._send_json({"error": msg2}, status=400)
+                        return
+                    steps_to_run.append(s2)
+                    reset_all = False
+                else:
+                    s1 = build_transcribe_step(body, pdir, vid)
+                    ok2, msg2, s2 = build_translate_step(body, pdir, skip_src_check=True)
+                    if not ok2 or not s2:
+                        self._send_json({"error": msg2}, status=400)
+                        return
+                    steps_to_run.extend([s1, s2])
+                    reset_all = True
                 ok3, msg3, s3 = build_export_step(mode, body, pdir, vid, skip_srt_check=True)
                 if not ok3 or not s3:
                     self._send_json({"error": msg3}, status=400)
                     return
-                if not run_pipeline([s1, s2, s3], reset_all=True):
+                steps_to_run.append(s3)
+                if not run_pipeline(steps_to_run, reset_all=reset_all):
                     self._send_json({"error": "Đang có tác vụ khác chạy, vui lòng đợi hoàn tất."}, status=409)
                     return
             self._send_json({"started": True})

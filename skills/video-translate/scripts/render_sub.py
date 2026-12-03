@@ -107,6 +107,9 @@ def main() -> None:
     ass_text = build_ass(entries, width, height, args.font, args.font_size, args.margin_v)
     vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass", entries=entries, mask_always=args.mask_always)
 
+    import os
+
+    tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         (tmp_dir / "sub.ass").write_text(ass_text, encoding="utf-8")
@@ -117,10 +120,15 @@ def main() -> None:
             cmd += ["-vf", vf]
         cmd += [
             "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p",
-            "-c:a", "copy", "-movflags", "+faststart", str(out),
+            "-c:a", "copy", "-movflags", "+faststart", str(tmp_out),
         ]
         emit_progress(5, "Bắt đầu ghép phụ đề VietSub...")
-        run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=5, pct_end=99, label="Render VietSub")
+        try:
+            run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=5, pct_end=99, label="Render VietSub")
+            os.replace(str(tmp_out), str(out))
+        finally:
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
 
     emit_progress(100, "Xuất VietSub hoàn tất")
     print("Rendered VietSub:", out, flush=True)

@@ -4,6 +4,7 @@ import argparse
 import array
 import asyncio
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -214,57 +215,64 @@ def main() -> None:
     if dur_s <= 0:
         dur_s = (entries[-1].end_ms / 1000.0) + 0.5
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        emit_progress(4, f"Đang tạo giọng đọc {len(entries)} câu...")
-        print(f"Synthesizing {len(entries)} cues with {args.voice}...", flush=True)
-        mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate))
-        emit_progress(55 if args.audio_only else 45, "Đang ghép timeline giọng nói...")
-        dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
+    tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix or '.mp4'}")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            emit_progress(4, f"Đang tạo giọng đọc {len(entries)} câu...")
+            print(f"Synthesizing {len(entries)} cues with {args.voice}...", flush=True)
+            mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate))
+            emit_progress(55 if args.audio_only else 45, "Đang ghép timeline giọng nói...")
+            dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
 
-        ff = ffmpeg_exe()
-        if args.audio_only:
-            emit_progress(78, f"Đang xuất file audio ({out.suffix.lower() or '.mp3'})...")
-            ext = out.suffix.lower()
-            if ext == ".wav":
-                shutil.copy2(str(dub_wav), str(out))
-            elif ext == ".m4a":
-                subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(out)], check=True)
+            ff = ffmpeg_exe()
+            if args.audio_only:
+                emit_progress(78, f"Đang xuất file audio ({out.suffix.lower() or '.mp3'})...")
+                ext = out.suffix.lower()
+                if ext == ".wav":
+                    shutil.copy2(str(dub_wav), str(tmp_out))
+                elif ext == ".m4a":
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(tmp_out)], check=True)
+                else:
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_out)], check=True)
+                os.replace(str(tmp_out), str(out))
+                emit_progress(100, "Xuất Audio Lồng Tiếng hoàn tất")
+                print("Rendered dubbed audio:", out, flush=True)
+                return
+
+            assert video is not None
+            cmd = [ff, "-y", "-loglevel", "error", "-i", str(video), "-i", str(dub_wav)]
+            if not has_audio:
+                af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"
+            elif args.separate_vocals:
+                emit_progress(50, "Đang tách nhạc nền bằng demucs...")
+                bgm = separate_bgm(video, tmp_dir)
+                cmd += ["-i", str(bgm)]
+                af = f"[2:a]volume={args.bgm_volume}[bgm];[1:a]pan=stereo|c0=c0|c1=c0[vox];[bgm][vox]amix=inputs=2:duration=first:normalize=0[aout]"
             else:
-                subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(out)], check=True)
-            emit_progress(100, "Xuất Audio Lồng Tiếng hoàn tất")
-            print("Rendered dubbed audio:", out, flush=True)
-            return
+                af = (
+                    "[1:a]pan=stereo|c0=c0|c1=c0,asplit=2[sc][vox];"
+                    "[0:a][sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[ducked];"
+                    "[ducked][vox]amix=inputs=2:duration=first:normalize=0[aout]"
+                )
 
-        assert video is not None
-        cmd = [ff, "-y", "-loglevel", "error", "-i", str(video), "-i", str(dub_wav)]
-        if not has_audio:
-            af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"
-        elif args.separate_vocals:
-            emit_progress(50, "Đang tách nhạc nền bằng demucs...")
-            bgm = separate_bgm(video, tmp_dir)
-            cmd += ["-i", str(bgm)]
-            af = f"[2:a]volume={args.bgm_volume}[bgm];[1:a]pan=stereo|c0=c0|c1=c0[vox];[bgm][vox]amix=inputs=2:duration=first:normalize=0[aout]"
-        else:
-            af = (
-                "[1:a]pan=stereo|c0=c0|c1=c0,asplit=2[sc][vox];"
-                "[0:a][sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[ducked];"
-                "[ducked][vox]amix=inputs=2:duration=first:normalize=0[aout]"
-            )
+            if args.with_sub:
+                (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
+                vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass", entries=entries, mask_always=args.mask_always)
+                if "[v]" not in vf:
+                    vf = f"[0:v]{vf}[v]"
+                fc = f"{vf};{af}"
+                cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p"]
+            else:
+                cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy"]
 
-        if args.with_sub:
-            (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
-            vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass", entries=entries, mask_always=args.mask_always)
-            if "[v]" not in vf:
-                vf = f"[0:v]{vf}[v]"
-            fc = f"{vf};{af}"
-            cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[aout]", "-c:v", "libx264", "-preset", "medium", "-crf", str(args.crf), "-pix_fmt", "yuv420p"]
-        else:
-            cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy"]
-
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)]
-        emit_progress(52, "Đang render video & trộn âm thanh...")
-        run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=52, pct_end=99, label="Render Lồng Tiếng")
+            cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(tmp_out)]
+            emit_progress(52, "Đang render video & trộn âm thanh...")
+            run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=52, pct_end=99, label="Render Lồng Tiếng")
+            os.replace(str(tmp_out), str(out))
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
 
     emit_progress(100, "Xuất Lồng Tiếng MP4 hoàn tất")
     print("Rendered dubbed video:", out, flush=True)
