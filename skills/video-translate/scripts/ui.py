@@ -267,21 +267,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
   .topbar h1 { margin: 0; font-size: 19px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 10px; }
 
-  .progress-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
-  .progress-card.running { border-color: rgba(56, 189, 248, 0.55); }
-  .progress-card.done { border-color: rgba(34, 197, 94, 0.55); }
-  .progress-card.error { border-color: rgba(239, 68, 68, 0.7); background: rgba(127, 29, 29, 0.22); }
-  .progress-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 12.5px; font-weight: 600; flex-wrap: wrap; }
-  .progress-left { display: flex; align-items: center; gap: 8px; }
   .status-dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; display: inline-block; flex-shrink: 0; }
-  .progress-card.running .status-dot { background: #38bdf8; box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.25); animation: pulse 1.2s infinite; }
-  .progress-card.done .status-dot { background: #22c55e; }
-  .progress-card.error .status-dot { background: #ef4444; }
   @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
-  .progress-track { width: 100%; height: 7px; background: #020617; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
-  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.3s ease; border-radius: 999px; }
-  .progress-card.done .progress-fill { background: linear-gradient(90deg, #16a34a, #4ade80); }
-  .progress-card.error .progress-fill { background: #ef4444; }
 
   /* Balanced 2-column grid where each left/right pair shares exact row height */
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
@@ -297,6 +284,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .form-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
   .form-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; }
   .form-4 { display: grid; grid-template-columns: 82px 1fr 1.1fr auto; gap: 8px; align-items: end; }
+  .form-whisper { display: grid; grid-template-columns: 1fr 1.35fr 1.1fr auto; gap: 8px; align-items: end; }
   label { font-size: 11.5px; font-weight: 500; color: var(--muted); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   label.inline-check { flex-direction: row; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text); background: var(--subpanel); border: 1px solid var(--border); border-radius: 7px; padding: 0 10px; height: 34px; cursor: pointer; }
   label.inline-check input { width: auto; height: auto; margin: 0; accent-color: var(--accent); }
@@ -321,22 +309,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .pill { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: #09101f; color: var(--muted); border: 1px solid var(--border); white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 
-  .canvas-stage { flex: 1; background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 6px; display: flex; justify-content: center; align-items: center; min-height: 220px; }
-  .canvas-wrap { position: relative; display: inline-block; max-width: 100%; border-radius: 6px; overflow: hidden; }
-  #frameCanvas { display: block; max-width: 100%; max-height: 250px; cursor: crosshair; }
-  video { width: 100%; flex: 1; min-height: 190px; max-height: 260px; border-radius: 8px; background: #020617; border: 1px solid var(--border); }
+  .canvas-stage { flex: 1 1 0; background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 8px; display: flex; justify-content: center; align-items: center; min-height: 240px; }
+  .canvas-wrap { position: relative; display: flex; justify-content: center; align-items: center; max-width: 100%; max-height: 100%; border-radius: 6px; overflow: hidden; }
+  #frameCanvas { display: block; max-width: 100%; max-height: 380px; width: auto; height: auto; cursor: crosshair; }
+  video { width: 100%; flex: 1 1 0; min-height: 210px; max-height: 290px; border-radius: 8px; background: #020617; border: 1px solid var(--border); }
 
-  .srt-scroll { flex: 1; min-height: 300px; max-height: 410px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #09101f; }
+  .srt-scroll { flex: 1 1 0; min-height: 280px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #09101f; }
   .srt-table { width: 100%; border-collapse: collapse; font-size: 12px; }
   .srt-table thead th { position: sticky; top: 0; background: #131c2e; z-index: 1; color: var(--muted); font-weight: 600; }
   .srt-table th, .srt-table td { border-bottom: 1px solid var(--border-soft); padding: 6px 8px; text-align: left; vertical-align: middle; }
   .srt-table td:first-child { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); white-space: nowrap; }
   .srt-table input { width: 100%; height: 30px; font-size: 12px; padding: 0 8px; background: #0f172a; }
 
-  pre#logs { background: #020617; color: #cbd5e1; border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; height: 130px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
-
-  .srt-scroll::-webkit-scrollbar, pre#logs::-webkit-scrollbar, .step-log::-webkit-scrollbar { width: 7px; height: 7px; }
-  .srt-scroll::-webkit-scrollbar-thumb, pre#logs::-webkit-scrollbar-thumb, .step-log::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+  .srt-scroll::-webkit-scrollbar, .step-log::-webkit-scrollbar { width: 7px; height: 7px; }
+  .srt-scroll::-webkit-scrollbar-thumb, .step-log::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
 
   .run-all-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .run-all-bar select { width: auto; min-width: 175px; }
@@ -357,11 +343,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .step-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.25s ease; border-radius: 999px; }
   .step-monitor.done .step-fill { background: linear-gradient(90deg, #16a34a, #4ade80); }
   .step-monitor.error .step-fill { background: #ef4444; }
-  .step-log { background: #030712; color: #cbd5e1; border: 1px solid rgba(51, 65, 85, 0.55); border-radius: 5px; padding: 5px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.38; height: 60px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
+  .step-log { background: #030712; color: #cbd5e1; border: 1px solid rgba(51, 65, 85, 0.55); border-radius: 5px; padding: 5px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.38; height: 48px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
 
   @media (max-width: 1024px) {
     .grid { grid-template-columns: 1fr; }
-    .form-4, .form-3, .form-2 { grid-template-columns: 1fr; }
+    .form-4, .form-whisper, .form-3, .form-2 { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -433,7 +419,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div class="subbox">
         <div class="subbox-title">Whisper</div>
-        <div class="form-3">
+        <div class="form-whisper">
           <label>Ngôn ngữ
             <select id="srcLang">
               <option value="zh" selected>Trung (zh)</option>
@@ -458,8 +444,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="cuda">cuda (GPU NVIDIA)</option>
             </select>
           </label>
-        </div>
-        <div class="row" style="justify-content:flex-end;">
           <button data-job-btn="1" onclick="runTranscribe()">Tách thoại</button>
         </div>
         <div id="stepBox-transcribe" class="step-monitor">
@@ -618,29 +602,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-  </div>
-
-  <div id="progressCard" class="progress-card">
-    <div class="progress-head">
-      <div class="progress-left">
-        <span class="status-dot"></span>
-        <span id="progressTitle">Sẵn sàng</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span id="progressTimer" class="pill">00:00</span>
-        <span id="progressPct" class="pill">0%</span>
-      </div>
-    </div>
-    <div class="progress-track">
-      <div id="progressFill" class="progress-fill"></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-head">
-      <h2 class="card-title"><span class="step-tag">LOG</span> Nhật ký</h2>
-    </div>
-    <pre id="logs">Chưa có tác vụ nào.</pre>
   </div>
 </div>
 
@@ -1005,8 +966,6 @@ setInterval(async () => {
     const res = await fetch('/api/status');
     const st = await res.json();
     const state = st.state || (st.running ? 'running' : 'idle');
-    const card = document.getElementById('progressCard');
-    card.className = 'progress-card ' + (state !== 'idle' ? state : '');
 
     if (st.steps) {
       updateStepBox('transcribe', st.steps.transcribe);
@@ -1016,7 +975,7 @@ setInterval(async () => {
 
     const pill = document.getElementById('statusPill');
     if (state === 'running') {
-      pill.textContent = 'Đang chạy... ' + (st.progress || 0) + '%';
+      pill.textContent = (st.stage_text ? st.stage_text + ' · ' : 'Đang chạy... ') + (st.progress || 0) + '%';
       pill.style.color = '#38bdf8';
     } else if (state === 'done') {
       pill.textContent = 'Hoàn thành ✓';
@@ -1029,31 +988,9 @@ setInterval(async () => {
       pill.style.color = '';
     }
 
-    const titleEl = document.getElementById('progressTitle');
-    if (state === 'running') {
-      titleEl.textContent = (st.job_name ? st.job_name + ' — ' : '') + (st.stage_text || 'Đang xử lý...');
-    } else if (state === 'done' || state === 'error') {
-      titleEl.textContent = st.stage_text || (state === 'done' ? 'Hoàn thành ✓' : 'Lỗi ✗');
-    } else {
-      titleEl.textContent = 'Sẵn sàng';
-    }
-
-    const pct = Math.max(0, Math.min(100, Number(st.progress || 0)));
-    document.getElementById('progressFill').style.width = pct + '%';
-    document.getElementById('progressPct').textContent = pct + '%';
-    document.getElementById('progressTimer').textContent = fmtDuration(st.elapsed_s || 0);
-
     document.querySelectorAll('button[data-job-btn]').forEach(btn => {
       btn.disabled = Boolean(st.running);
     });
-
-    const logsEl = document.getElementById('logs');
-    const prevLogs = logsEl.textContent;
-    const nextLogs = st.logs.join('\n') || 'Chưa có tác vụ nào.';
-    if (prevLogs !== nextLogs) {
-      logsEl.textContent = nextLogs;
-      logsEl.scrollTop = logsEl.scrollHeight;
-    }
 
     if (!keyInitialized) {
       keyInitialized = true;
