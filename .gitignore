@@ -18,3 +18,4 @@ workspace/
 .gemini_key
 .gemini_keys.json
 .env
+*.lnk

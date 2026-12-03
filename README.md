@@ -43,7 +43,7 @@ python skills\video-translate\scripts\doctor.py --full
 
 ### 2. Mở Web UI
 
-Nhấp đúp **`Mo_Giao_Dien.bat`** (hoặc chạy lệnh):
+Nhấp đúp **`VideoTranslate.bat`** (hoặc tạo shortcut có icon đẹp bằng **`Create_Shortcut.bat`** rồi mở `Video Translate.lnk`):
 
 ```powershell
 python skills\video-translate\scripts\ui.py --workdir workspace --port 8765
@@ -90,9 +90,11 @@ python skills/video-translate/scripts/dub.py - work/vi.srt --audio-only --output
 ## Cấu trúc dự án
 
 ```text
-├── Mo_Giao_Dien.bat              # Khởi động nhanh Web UI trên Windows (port 8765)
+├── VideoTranslate.bat            # Khởi động nhanh Web UI trên Windows (port 8765)
+├── Create_Shortcut.bat           # Tạo shortcut "Video Translate.lnk" gắn icon assets/app.ico
+├── assets/app.ico                # Icon studio cho shortcut và trình khởi chạy
 ├── plugin.json                   # Metadata plugin cho Google Antigravity
-├── .gitignore                    # Chặn workspace/, *.mp4, *.srt, .env, .gemini_keys.json
+├── .gitignore                    # Chặn workspace/, *.mp4, *.srt, *.lnk, .env, .gemini_keys.json
 └── skills/video-translate/
     ├── SKILL.md                  # Hướng dẫn pipeline cho Antigravity Agent
     ├── references/               # Tài liệu tham khảo styling ASS & prompt dịch

@@ -1,4 +1,5 @@
 @echo off
+title Video Translate Studio
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"

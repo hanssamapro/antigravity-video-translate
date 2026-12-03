@@ -518,6 +518,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2322d3ee'/%3E%3Cstop offset='100%25' stop-color='%233b82f6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%230b1120' stroke='%2322d3ee' stroke-width='2.5'/%3E%3Cpolygon points='23,16 47,29 23,42' fill='url(%23g)'/%3E%3Crect x='14' y='46' width='36' height='4' rx='2' fill='%23e2e8f0'/%3E%3Crect x='21' y='53' width='22' height='3.5' rx='1.75' fill='%2322d3ee'/%3E%3C/svg%3E" />
 <title>Video Translate Studio</title>
 <style>
   :root {
