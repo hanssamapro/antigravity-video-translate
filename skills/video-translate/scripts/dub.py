@@ -86,10 +86,20 @@ def decode_and_fit(mp3_path: Path, wav_out: Path, slot_ms: float, max_speed: flo
     raw_wav = wav_out.with_suffix(".raw.wav")
     ff = ffmpeg_exe()
     subprocess.run(
-        [ff, "-y", "-loglevel", "error", "-i", str(mp3_path), "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav)],
+        [
+            ff, "-y", "-loglevel", "error", "-i", str(mp3_path),
+            "-af", "silenceremove=start_periods=1:start_threshold=-45dB",
+            "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav),
+        ],
         check=True,
     )
     dur_ms = wav_duration_ms(raw_wav)
+    if dur_ms <= 20:
+        subprocess.run(
+            [ff, "-y", "-loglevel", "error", "-i", str(mp3_path), "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav)],
+            check=True,
+        )
+        dur_ms = wav_duration_ms(raw_wav)
     if slot_ms > 150 and dur_ms > slot_ms:
         speed = min(max_speed, dur_ms / slot_ms)
         subprocess.run(
@@ -153,10 +163,11 @@ def separate_bgm(video: Path, tmp_dir: Path) -> Path:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Create Vietnamese dubbed MP4 from video + SRT")
-    ap.add_argument("video", help="Input video file")
+    ap = argparse.ArgumentParser(description="Create Vietnamese dubbed MP4 or audio-only track from SRT")
+    ap.add_argument("video", help="Input video file (or '-' when --audio-only is used without a video)")
     ap.add_argument("srt", help="Translated Vietnamese SRT file")
-    ap.add_argument("--output", default="output/dubbed.mp4", help="Output MP4 path")
+    ap.add_argument("--output", default="output/dubbed.mp4", help="Output MP4 (or MP3/WAV with --audio-only)")
+    ap.add_argument("--audio-only", action="store_true", help="Export only the synced Vietnamese voiceover audio file (skip video render)")
     ap.add_argument("--voice", default="vi-VN-NamMinhNeural", help="edge-tts voice (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural)")
     ap.add_argument("--rate", default="+5%", help="edge-tts base speaking rate, e.g. +0%%, +10%%")
     ap.add_argument("--max-speed", type=float, default=1.45, help="Max auto-fit speedup per cue")
@@ -173,7 +184,6 @@ def main() -> None:
     except ImportError:
         sys.exit("edge-tts not installed. Run scripts/doctor.py first.")
 
-    video = Path(args.video).resolve()
     srt_path = Path(args.srt).resolve()
     out = Path(args.output).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -182,19 +192,43 @@ def main() -> None:
     if not entries:
         sys.exit(f"No subtitle entries in {srt_path}")
 
-    width, height, dur_s, has_audio = probe_video(video)
+    has_video = args.video not in ("-", "none", "NONE", "") and Path(args.video).exists()
+    if not has_video and not args.audio_only:
+        sys.exit(f"Video file not found: {args.video}")
+
+    if has_video:
+        video = Path(args.video).resolve()
+        width, height, dur_s, has_audio = probe_video(video)
+    else:
+        video = None
+        width, height, dur_s, has_audio = 0, 0, 0.0, False
+
     if dur_s <= 0:
-        dur_s = (entries[-1].end_ms / 1000.0) + 1.0
+        dur_s = (entries[-1].end_ms / 1000.0) + 0.5
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         emit_progress(4, f"Đang tạo giọng đọc {len(entries)} câu...")
         print(f"Synthesizing {len(entries)} cues with {args.voice}...", flush=True)
         mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate))
-        emit_progress(45, "Đang ghép timeline giọng nói...")
+        emit_progress(55 if args.audio_only else 45, "Đang ghép timeline giọng nói...")
         dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
 
         ff = ffmpeg_exe()
+        if args.audio_only:
+            emit_progress(78, f"Đang xuất file audio ({out.suffix.lower() or '.mp3'})...")
+            ext = out.suffix.lower()
+            if ext == ".wav":
+                shutil.copy2(str(dub_wav), str(out))
+            elif ext == ".m4a":
+                subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(out)], check=True)
+            else:
+                subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(out)], check=True)
+            emit_progress(100, "Xuất Audio Lồng Tiếng hoàn tất")
+            print("Rendered dubbed audio:", out, flush=True)
+            return
+
+        assert video is not None
         cmd = [ff, "-y", "-loglevel", "error", "-i", str(video), "-i", str(dub_wav)]
         if not has_audio:
             af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"

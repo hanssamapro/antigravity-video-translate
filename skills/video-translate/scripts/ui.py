@@ -325,6 +325,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="row">
           <button class="success" data-job-btn="1" onclick="runRenderSub()">Xuất VietSub MP4</button>
           <button class="success" data-job-btn="1" onclick="runDub()">Xuất Lồng Tiếng MP4</button>
+          <button data-job-btn="1" onclick="runDubAudio()" style="background:#7c3aed;">Chỉ Xuất Audio Lồng Tiếng (.mp3)</button>
         </div>
       </div>
     </div>
@@ -346,9 +347,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>Video kết quả</h2>
+        <h2>Kết quả (Video / Audio)</h2>
         <video id="outVideo" controls></video>
-        <div id="outLink" style="margin-top:6px;font-size:12px;color:var(--muted);"></div>
+        <audio id="outAudio" controls style="width:100%;display:none;margin-bottom:8px;"></audio>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+          <span id="outLink" style="font-size:12px;color:var(--muted);"></span>
+          <a id="outDownload" href="#" style="display:none;font-size:12px;color:#38bdf8;font-weight:600;text-decoration:none;">⬇ Tải file kết quả</a>
+          <a id="srtDownload" href="/media/work/vi.srt?download=1" style="font-size:12px;color:#94a3b8;text-decoration:none;">⬇ Tải vi.srt</a>
+        </div>
       </div>
     </div>
   </div>
@@ -503,6 +509,16 @@ function runDub() {
   });
 }
 
+function runDubAudio() {
+  postJson('/api/dub_audio', {
+    backend: document.getElementById('trBackend').value,
+    model: document.getElementById('geminiModel').value,
+    apiKey: document.getElementById('geminiKey').value.trim(),
+    voice: document.getElementById('voice').value,
+    rate: document.getElementById('voiceRate').value
+  });
+}
+
 async function loadSrts() {
   const res = await fetch('/api/srt');
   const data = await res.json();
@@ -609,7 +625,24 @@ setInterval(async () => {
       const outKey = st.last_output + '|' + (st.last_output_ts || 0);
       if (outKey !== lastOut) {
         lastOut = outKey;
-        document.getElementById('outVideo').src = '/media/' + encodeURIComponent(st.last_output) + '?_=' + Date.now();
+        const mediaUrl = '/media/' + encodeURIComponent(st.last_output) + '?_=' + Date.now();
+        const isAudio = /\.(mp3|wav|m4a)$/i.test(st.last_output);
+        const vidEl = document.getElementById('outVideo');
+        const audEl = document.getElementById('outAudio');
+        const dlEl = document.getElementById('outDownload');
+        if (isAudio) {
+          vidEl.pause();
+          vidEl.style.display = 'none';
+          audEl.style.display = 'block';
+          audEl.src = mediaUrl;
+        } else {
+          audEl.pause();
+          audEl.style.display = 'none';
+          vidEl.style.display = 'block';
+          vidEl.src = mediaUrl;
+        }
+        dlEl.href = '/media/' + encodeURIComponent(st.last_output) + '?download=1';
+        dlEl.style.display = 'inline-block';
         document.getElementById('outLink').textContent = 'File đã xuất: ' + st.last_output;
       }
     }
@@ -634,7 +667,7 @@ def make_handler(workdir: Path):
         return max(vids, key=lambda p: p.stat().st_mtime) if vids else None
 
     def find_existing_output() -> tuple[str, float]:
-        outs = [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"} and p.stat().st_size > 0]
+        outs = [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a"} and p.stat().st_size > 0]
         if not outs:
             return "", 0
         newest = max(outs, key=lambda p: p.stat().st_mtime)
@@ -778,6 +811,9 @@ def make_handler(workdir: Path):
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
+                qs = urllib.parse.parse_qs(parsed.query)
+                if qs.get("download", ["0"])[0] == "1":
+                    self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
                 self.end_headers()
                 self.wfile.write(data)
                 return
@@ -824,6 +860,31 @@ def make_handler(workdir: Path):
                     encoding="utf-8",
                 )
                 self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/dub_audio":
+                ok, msg, srt_file = validate_before_render(body)
+                if not ok or srt_file is None:
+                    self._send_json({"error": msg}, status=400)
+                    return
+                out_file = out_dir / "dubbed_voice.mp3"
+                raw_rate = (body.get("rate") or "").strip() or "+0%"
+                vid_arg = str(vid) if vid and vid.exists() else "-"
+                cmd = [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "dub.py"),
+                    vid_arg,
+                    str(srt_file),
+                    "--audio-only",
+                    "--output",
+                    str(out_file),
+                    "--voice",
+                    body.get("voice", "vi-VN-NamMinhNeural"),
+                    "--rate",
+                    raw_rate,
+                ]
+                run_job(cmd, "output/dubbed_voice.mp3", job_name="Xuất Audio Lồng Tiếng (.mp3)")
+                self._send_json({"started": True})
                 return
 
             if not vid or not vid.exists():
