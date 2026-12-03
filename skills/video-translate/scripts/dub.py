@@ -181,8 +181,9 @@ def main() -> None:
     ap.add_argument("--separate-vocals", action="store_true", help="Strip original speech with demucs, preserving BGM/SFX")
     ap.add_argument("--bgm-volume", type=float, default=0.35, help="Background volume when --separate-vocals is used")
     ap.add_argument("--with-sub", action="store_true", help="Also burn Vietnamese ASS subtitles")
-    ap.add_argument("--mask-mode", default="none", choices=["none", "blur", "box"])
+    ap.add_argument("--mask-mode", default="none", choices=["none", "blur", "box", "blur_always", "box_always"])
     ap.add_argument("--mask-box", default=None, help="Normalized x,y,w,h to mask source hardsubs")
+    ap.add_argument("--mask-always", action="store_true", help="Apply mask across the entire video instead of only during SRT cues")
     ap.add_argument("--crf", type=int, default=20)
     args = ap.parse_args()
 
@@ -253,7 +254,7 @@ def main() -> None:
 
         if args.with_sub:
             (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
-            vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass")
+            vf = build_video_filter(args.mask_mode, args.mask_box, width, height, "sub.ass", entries=entries, mask_always=args.mask_always)
             if "[v]" not in vf:
                 vf = f"[0:v]{vf}[v]"
             fc = f"{vf};{af}"

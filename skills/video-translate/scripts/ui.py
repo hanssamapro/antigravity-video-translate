@@ -400,8 +400,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label>Kiểu che
           <select id="maskMode">
             <option value="none">Không che</option>
-            <option value="blur" selected>Làm mờ (Blur)</option>
-            <option value="box">Hộp tối (Box)</option>
+            <option value="blur" selected>Làm mờ theo sub (Blur)</option>
+            <option value="blur_always">Làm mờ toàn video (Blur)</option>
+            <option value="box">Hộp tối theo sub (Box)</option>
+            <option value="box_always">Hộp tối toàn video (Box)</option>
           </select>
         </label>
         <label>Tọa độ (x, y, w, h)
