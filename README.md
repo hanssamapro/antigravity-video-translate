@@ -55,6 +55,8 @@ Trình duyệt sẽ tự mở tại `http://127.0.0.1:8765`.
 
 ## Quy trình sử dụng nhanh trên Web UI
 
+> **Chế độ 1 chạm (`▶ Chạy tất cả`):** Chọn đầu ra mong muốn ở góc trên bên phải (`Lồng tiếng MP4` / `VietSub MP4` / `Audio MP3`) rồi bấm **`▶ Chạy tất cả`** để tự động chạy nối tiếp từ **Tách thoại → Dịch phụ đề → Xuất thành phẩm**. Mỗi box bước đều có thanh tiến trình và khung log riêng để theo dõi trực tiếp.
+
 1. **01 · Video nguồn & Vùng che chữ**: Tải video lên, bấm **Lấy ảnh** ở giây có chữ gốc rồi kéo chuột trực tiếp trên ảnh để khoanh vùng cần làm mờ (`Làm mờ (Blur)` hoặc `Hộp tối (Box)`).
 2. **02 · Tách thoại & Dịch phụ đề**:
    - Chọn ngôn ngữ gốc + model Whisper → **Tách thoại** để sinh `source.srt`.

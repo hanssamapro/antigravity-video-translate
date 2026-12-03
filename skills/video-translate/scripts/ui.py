@@ -22,10 +22,29 @@ from translate_srt import check_gemini_keys, collect_gemini_keys, mask_key, pars
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 STATE_LOCK = threading.Lock()
+STEP_KEYS = ("transcribe", "translate", "export")
+
+
+def empty_step() -> dict:
+    return {
+        "state": "idle",
+        "progress": 0,
+        "stage_text": "Chờ",
+        "started_at": 0.0,
+        "elapsed_s": 0.0,
+        "logs": [],
+    }
+
+
+def empty_steps() -> dict[str, dict]:
+    return {k: empty_step() for k in STEP_KEYS}
+
+
 JOB_STATE = {
     "running": False,
     "state": "idle",
     "job_name": "",
+    "active_step": "",
     "progress": 0,
     "stage_text": "Sẵn sàng",
     "started_at": 0.0,
@@ -33,7 +52,9 @@ JOB_STATE = {
     "logs": [],
     "last_output": "",
     "last_output_ts": 0,
+    "srt_ts": 0.0,
     "exit_code": None,
+    "steps": empty_steps(),
 }
 PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
 GEMINI_CHECK_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, bool, str]] = {}
@@ -61,11 +82,146 @@ def check_gemini_cached(keys: list[str], model: str) -> tuple[bool, str]:
     return ok, msg
 
 
-def append_log(line: str) -> None:
+def append_log(line: str, step_key: str | None = None) -> None:
+    clean = line.rstrip("\r\n")
     with STATE_LOCK:
-        JOB_STATE["logs"].append(line.rstrip("\r\n"))
+        JOB_STATE["logs"].append(clean)
         if len(JOB_STATE["logs"]) > 400:
             JOB_STATE["logs"] = JOB_STATE["logs"][-400:]
+        if step_key and step_key in JOB_STATE["steps"]:
+            slogs = JOB_STATE["steps"][step_key]["logs"]
+            slogs.append(clean)
+            if len(slogs) > 120:
+                JOB_STATE["steps"][step_key]["logs"] = slogs[-120:]
+
+
+def run_pipeline(steps_spec: list[dict], reset_all: bool = False) -> bool:
+    """Execute one or multiple pipeline steps sequentially while updating per-step and overall state."""
+    if not steps_spec:
+        return False
+    total = len(steps_spec)
+    first_name = steps_spec[0].get("job_name", "Đang xử lý")
+    overall_name = f"Chạy tự động ({total} bước)" if total > 1 else first_name
+
+    with STATE_LOCK:
+        if JOB_STATE["running"]:
+            return False
+        now = time.time()
+        JOB_STATE["running"] = True
+        JOB_STATE["state"] = "running"
+        JOB_STATE["job_name"] = overall_name
+        JOB_STATE["active_step"] = steps_spec[0]["step_key"]
+        JOB_STATE["progress"] = 1
+        JOB_STATE["stage_text"] = f"Bước 1/{total}: {first_name}..." if total > 1 else "Đang khởi chạy..."
+        JOB_STATE["started_at"] = now
+        JOB_STATE["elapsed_s"] = 0.0
+        JOB_STATE["logs"] = []
+        JOB_STATE["exit_code"] = None
+        if reset_all:
+            JOB_STATE["steps"] = empty_steps()
+        else:
+            for sp in steps_spec:
+                JOB_STATE["steps"][sp["step_key"]] = empty_step()
+
+    def worker() -> None:
+        final_code = 0
+        last_out = ""
+        try:
+            for idx, sp in enumerate(steps_spec):
+                step_key = sp["step_key"]
+                step_name = sp.get("job_name", step_key)
+                cmd = sp["cmd"]
+                extra_env = sp.get("extra_env") or {}
+                step_start = time.time()
+
+                with STATE_LOCK:
+                    JOB_STATE["active_step"] = step_key
+                    st = JOB_STATE["steps"][step_key]
+                    st["state"] = "running"
+                    st["progress"] = 2
+                    st["stage_text"] = "Đang khởi chạy..."
+                    st["started_at"] = step_start
+                    st["elapsed_s"] = 0.0
+                    st["logs"] = [f"$ {' '.join(cmd)}"]
+                    JOB_STATE["logs"].append(f"\n=== [{idx + 1}/{total}] {step_name} ===" if total > 1 else f"$ {' '.join(cmd)}")
+                    if total > 1:
+                        JOB_STATE["logs"].append(f"$ {' '.join(cmd)}")
+                    JOB_STATE["stage_text"] = f"Bước {idx + 1}/{total}: {step_name}" if total > 1 else "Đang khởi chạy..."
+
+                code = -1
+                try:
+                    env = os.environ.copy()
+                    env["PYTHONUNBUFFERED"] = "1"
+                    env["PYTHONIOENCODING"] = "utf-8"
+                    env["PYTHONUTF8"] = "1"
+                    env.update(extra_env)
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        stripped = line.strip()
+                        m = PROGRESS_RE.match(stripped)
+                        if m:
+                            pct = max(0, min(100, int(m.group(1))))
+                            txt = m.group(2).strip()
+                            with STATE_LOCK:
+                                st = JOB_STATE["steps"][step_key]
+                                st["progress"] = pct
+                                if txt:
+                                    st["stage_text"] = txt
+                                overall_pct = int(((idx + (pct / 100.0)) / total) * 100)
+                                JOB_STATE["progress"] = max(1, min(99, overall_pct))
+                                if txt:
+                                    JOB_STATE["stage_text"] = f"Bước {idx + 1}/{total}: {txt}" if total > 1 else txt
+                            continue
+                        append_log(line, step_key=step_key)
+                    code = proc.wait()
+                except Exception as exc:
+                    append_log(f"ERROR: {exc}", step_key=step_key)
+
+                step_elapsed = round(max(0.0, time.time() - step_start), 1)
+                with STATE_LOCK:
+                    st = JOB_STATE["steps"][step_key]
+                    st["elapsed_s"] = step_elapsed
+                    if code == 0:
+                        st["state"] = "done"
+                        st["progress"] = 100
+                        st["stage_text"] = "Hoàn thành ✓"
+                        if step_key in ("transcribe", "translate"):
+                            JOB_STATE["srt_ts"] = time.time()
+                        if sp.get("output_path"):
+                            last_out = sp["output_path"]
+                    else:
+                        st["state"] = "error"
+                        st["stage_text"] = f"Lỗi (code {code}) ✗"
+                        final_code = code
+                        break
+        finally:
+            with STATE_LOCK:
+                JOB_STATE["running"] = False
+                JOB_STATE["active_step"] = ""
+                JOB_STATE["exit_code"] = final_code
+                JOB_STATE["elapsed_s"] = round(max(0.0, time.time() - float(JOB_STATE["started_at"] or time.time())), 1)
+                if final_code == 0:
+                    JOB_STATE["state"] = "done"
+                    JOB_STATE["progress"] = 100
+                    JOB_STATE["stage_text"] = f"{overall_name}: Hoàn thành ✓"
+                    if last_out:
+                        JOB_STATE["last_output"] = last_out
+                        JOB_STATE["last_output_ts"] = time.time()
+                else:
+                    JOB_STATE["state"] = "error"
+                    JOB_STATE["stage_text"] = f"{overall_name}: Lỗi (code {final_code}) ✗"
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
 
 
 def run_job(
@@ -73,71 +229,12 @@ def run_job(
     output_path: str = "",
     extra_env: dict[str, str] | None = None,
     job_name: str = "Đang xử lý",
+    step_key: str = "export",
 ) -> None:
-    with STATE_LOCK:
-        if JOB_STATE["running"]:
-            return
-        JOB_STATE["running"] = True
-        JOB_STATE["state"] = "running"
-        JOB_STATE["job_name"] = job_name
-        JOB_STATE["progress"] = 2
-        JOB_STATE["stage_text"] = "Đang khởi chạy..."
-        JOB_STATE["started_at"] = time.time()
-        JOB_STATE["elapsed_s"] = 0.0
-        JOB_STATE["logs"] = [f"$ {' '.join(cmd)}"]
-        JOB_STATE["exit_code"] = None
-
-    def worker() -> None:
-        code = -1
-        try:
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            env["PYTHONIOENCODING"] = "utf-8"
-            env["PYTHONUTF8"] = "1"
-            if extra_env:
-                env.update(extra_env)
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                stripped = line.strip()
-                m = PROGRESS_RE.match(stripped)
-                if m:
-                    pct = max(0, min(100, int(m.group(1))))
-                    txt = m.group(2).strip()
-                    with STATE_LOCK:
-                        JOB_STATE["progress"] = pct
-                        if txt:
-                            JOB_STATE["stage_text"] = txt
-                    continue
-                append_log(line)
-            code = proc.wait()
-        except Exception as exc:
-            append_log(f"ERROR: {exc}")
-        finally:
-            with STATE_LOCK:
-                JOB_STATE["running"] = False
-                JOB_STATE["exit_code"] = code
-                JOB_STATE["elapsed_s"] = round(max(0.0, time.time() - float(JOB_STATE["started_at"] or time.time())), 1)
-                if code == 0:
-                    JOB_STATE["state"] = "done"
-                    JOB_STATE["progress"] = 100
-                    JOB_STATE["stage_text"] = f"{job_name}: Hoàn thành ✓"
-                    if output_path:
-                        JOB_STATE["last_output"] = output_path
-                        JOB_STATE["last_output_ts"] = time.time()
-                else:
-                    JOB_STATE["state"] = "error"
-                    JOB_STATE["stage_text"] = f"{job_name}: Lỗi (code {code}) — Xem Nhật ký bên dưới ✗"
-
-    threading.Thread(target=worker, daemon=True).start()
+    run_pipeline(
+        [{"step_key": step_key, "job_name": job_name, "cmd": cmd, "extra_env": extra_env, "output_path": output_path}],
+        reset_all=False,
+    )
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -238,8 +335,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   pre#logs { background: #020617; color: #cbd5e1; border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; height: 130px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
 
-  .srt-scroll::-webkit-scrollbar, pre#logs::-webkit-scrollbar { width: 7px; height: 7px; }
-  .srt-scroll::-webkit-scrollbar-thumb, pre#logs::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+  .srt-scroll::-webkit-scrollbar, pre#logs::-webkit-scrollbar, .step-log::-webkit-scrollbar { width: 7px; height: 7px; }
+  .srt-scroll::-webkit-scrollbar-thumb, pre#logs::-webkit-scrollbar-thumb, .step-log::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+
+  .run-all-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .run-all-bar select { width: auto; min-width: 175px; }
+  .run-all-btn { background: linear-gradient(135deg, #0ea5e9, #2563eb); padding: 0 15px; box-shadow: 0 4px 14px rgba(14, 165, 233, 0.28); }
+  .run-all-btn:hover { background: linear-gradient(135deg, #38bdf8, #3b82f6); }
+
+  .step-monitor { background: #070d1b; border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+  .step-monitor.running { border-color: rgba(56, 189, 248, 0.55); }
+  .step-monitor.done { border-color: rgba(34, 197, 94, 0.5); }
+  .step-monitor.error { border-color: rgba(239, 68, 68, 0.65); }
+  .step-monitor-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11.5px; }
+  .step-monitor-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .step-stage { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .step-monitor.running .status-dot { background: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22); animation: pulse 1.2s infinite; }
+  .step-monitor.done .status-dot { background: #22c55e; }
+  .step-monitor.error .status-dot { background: #ef4444; }
+  .step-track { width: 100%; height: 5px; background: #020617; border-radius: 999px; overflow: hidden; }
+  .step-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.25s ease; border-radius: 999px; }
+  .step-monitor.done .step-fill { background: linear-gradient(90deg, #16a34a, #4ade80); }
+  .step-monitor.error .step-fill { background: #ef4444; }
+  .step-log { background: #030712; color: #cbd5e1; border: 1px solid rgba(51, 65, 85, 0.55); border-radius: 5px; padding: 5px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.38; height: 60px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
 
   @media (max-width: 1024px) {
     .grid { grid-template-columns: 1fr; }
@@ -251,6 +369,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="app">
   <div class="topbar">
     <h1>Video Translate Studio <span class="pill" id="statusPill">Sẵn sàng</span></h1>
+    <div class="run-all-bar">
+      <select id="runAllMode">
+        <option value="dub" selected>Đầu ra: Lồng tiếng MP4</option>
+        <option value="sub">Đầu ra: VietSub MP4</option>
+        <option value="audio">Đầu ra: Audio MP3</option>
+      </select>
+      <button class="run-all-btn" data-job-btn="1" onclick="runAll()">▶ Chạy tất cả</button>
+    </div>
   </div>
 
   <div class="grid">
@@ -336,6 +462,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="row" style="justify-content:flex-end;">
           <button data-job-btn="1" onclick="runTranscribe()">Tách thoại</button>
         </div>
+        <div id="stepBox-transcribe" class="step-monitor">
+          <div class="step-monitor-head">
+            <div class="step-monitor-left">
+              <span class="status-dot"></span>
+              <span id="stepStage-transcribe" class="step-stage">Chờ</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span id="stepTimer-transcribe" class="pill">00:00</span>
+              <span id="stepPct-transcribe" class="pill">0%</span>
+            </div>
+          </div>
+          <div class="step-track"><div id="stepFill-transcribe" class="step-fill"></div></div>
+          <pre id="stepLog-transcribe" class="step-log"></pre>
+        </div>
       </div>
 
       <div class="subbox" style="flex:1;">
@@ -393,6 +533,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <textarea id="customPrompt" rows="2" placeholder="Nhập yêu cầu ngữ cảnh hoặc xưng hô riêng..."></textarea>
           </label>
         </div>
+        <div id="stepBox-translate" class="step-monitor">
+          <div class="step-monitor-head">
+            <div class="step-monitor-left">
+              <span class="status-dot"></span>
+              <span id="stepStage-translate" class="step-stage">Chờ</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span id="stepTimer-translate" class="pill">00:00</span>
+              <span id="stepPct-translate" class="pill">0%</span>
+            </div>
+          </div>
+          <div class="step-track"><div id="stepFill-translate" class="step-fill"></div></div>
+          <pre id="stepLog-translate" class="step-log"></pre>
+        </div>
       </div>
     </div>
 
@@ -439,6 +593,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="success" data-job-btn="1" onclick="runRenderSub()">VietSub MP4</button>
           <button class="success" data-job-btn="1" onclick="runDub()">Lồng tiếng MP4</button>
           <button class="accent-purple" data-job-btn="1" onclick="runDubAudio()">Audio MP3</button>
+        </div>
+        <div id="stepBox-export" class="step-monitor">
+          <div class="step-monitor-head">
+            <div class="step-monitor-left">
+              <span class="status-dot"></span>
+              <span id="stepStage-export" class="step-stage">Chờ</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span id="stepTimer-export" class="pill">00:00</span>
+              <span id="stepPct-export" class="pill">0%</span>
+            </div>
+          </div>
+          <div class="step-track"><div id="stepFill-export" class="step-fill"></div></div>
+          <pre id="stepLog-export" class="step-log"></pre>
         </div>
       </div>
 
@@ -743,6 +911,49 @@ function runDubAudio() {
   });
 }
 
+function runAll() {
+  const b = document.getElementById('trBackend').value;
+  const model = b === 'gemini'
+    ? document.getElementById('geminiModel').value
+    : document.getElementById('ollamaModel').value;
+  postJson('/api/run_all', {
+    outputMode: document.getElementById('runAllMode').value,
+    lang: document.getElementById('srcLang').value,
+    whisperModel: document.getElementById('whisperModel').value,
+    device: document.getElementById('device').value,
+    backend: b,
+    model,
+    genre: document.getElementById('trGenre').value,
+    customPrompt: document.getElementById('customPrompt').value.trim(),
+    apiKey: document.getElementById('geminiKey').value.trim(),
+    src: document.getElementById('srcLang').value || 'auto',
+    voice: document.getElementById('voice').value,
+    rate: document.getElementById('voiceRate').value,
+    separateVocals: document.getElementById('sepVocals').checked,
+    withSub: document.getElementById('withSub').checked,
+    maskMode: document.getElementById('maskMode').value,
+    maskBox: document.getElementById('maskBox').value
+  });
+}
+
+function updateStepBox(key, s) {
+  const box = document.getElementById('stepBox-' + key);
+  if (!box || !s) return;
+  const st = s.state || 'idle';
+  box.className = 'step-monitor' + (st !== 'idle' ? ' ' + st : '');
+  const pct = Math.max(0, Math.min(100, Number(s.progress || 0)));
+  document.getElementById('stepStage-' + key).textContent = s.stage_text || 'Chờ';
+  document.getElementById('stepPct-' + key).textContent = pct + '%';
+  document.getElementById('stepTimer-' + key).textContent = fmtDuration(s.elapsed_s || 0);
+  document.getElementById('stepFill-' + key).style.width = pct + '%';
+  const logEl = document.getElementById('stepLog-' + key);
+  const nextText = (s.logs || []).join('\n');
+  if (logEl.textContent !== nextText) {
+    logEl.textContent = nextText;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+}
+
 async function loadSrts() {
   const res = await fetch('/api/srt');
   const data = await res.json();
@@ -786,6 +997,7 @@ function fmtDuration(sec) {
 }
 
 let lastOut = '';
+let lastSrtTs = 0;
 let wasRunning = false;
 let keyInitialized = false;
 setInterval(async () => {
@@ -795,6 +1007,12 @@ setInterval(async () => {
     const state = st.state || (st.running ? 'running' : 'idle');
     const card = document.getElementById('progressCard');
     card.className = 'progress-card ' + (state !== 'idle' ? state : '');
+
+    if (st.steps) {
+      updateStepBox('transcribe', st.steps.transcribe);
+      updateStepBox('translate', st.steps.translate);
+      updateStepBox('export', st.steps.export);
+    }
 
     const pill = document.getElementById('statusPill');
     if (state === 'running') {
@@ -859,7 +1077,10 @@ setInterval(async () => {
       document.getElementById('videoPathPill').textContent = 'Chưa có video';
     }
 
-    if (wasRunning && !st.running && st.exit_code === 0) {
+    if (st.srt_ts && st.srt_ts !== lastSrtTs) {
+      lastSrtTs = st.srt_ts;
+      loadSrts();
+    } else if (wasRunning && !st.running && st.exit_code === 0) {
       loadSrts();
     }
     wasRunning = Boolean(st.running);
@@ -897,8 +1118,13 @@ try {
   }
   const savedPrompt = localStorage.getItem('vt_custom_prompt');
   if (savedPrompt !== null) document.getElementById('customPrompt').value = savedPrompt;
+  const savedMode = localStorage.getItem('vt_run_all_mode');
+  if (savedMode && Array.from(document.getElementById('runAllMode').options).some(o => o.value === savedMode)) {
+    document.getElementById('runAllMode').value = savedMode;
+  }
   document.getElementById('trGenre').addEventListener('change', e => localStorage.setItem('vt_tr_genre', e.target.value));
   document.getElementById('customPrompt').addEventListener('input', e => localStorage.setItem('vt_custom_prompt', e.target.value));
+  document.getElementById('runAllMode').addEventListener('change', e => localStorage.setItem('vt_run_all_mode', e.target.value));
 } catch {}
 toggleTranslateFields();
 </script>
@@ -1044,10 +1270,20 @@ def make_handler(workdir: Path):
                 return
 
             if parsed.path == "/api/status":
+                now = time.time()
                 with STATE_LOCK:
                     payload = dict(JOB_STATE)
+                    payload["logs"] = list(JOB_STATE["logs"])
+                    steps_copy = {}
+                    for sk, sv in JOB_STATE["steps"].items():
+                        sc = dict(sv)
+                        sc["logs"] = list(sv["logs"])
+                        if sc.get("state") == "running" and sc.get("started_at"):
+                            sc["elapsed_s"] = round(max(0.0, now - float(sc["started_at"])), 1)
+                        steps_copy[sk] = sc
+                    payload["steps"] = steps_copy
                 if payload.get("running") and payload.get("started_at"):
-                    payload["elapsed_s"] = round(max(0.0, time.time() - float(payload["started_at"])), 1)
+                    payload["elapsed_s"] = round(max(0.0, now - float(payload["started_at"])), 1)
                 keys = resolve_gemini_keys()
                 projects = list_projects()
                 pdir = active_dir()
@@ -1164,6 +1400,8 @@ def make_handler(workdir: Path):
                 with STATE_LOCK:
                     JOB_STATE["last_output"] = ""
                     JOB_STATE["last_output_ts"] = 0
+                    if not JOB_STATE["running"]:
+                        JOB_STATE["steps"] = empty_steps()
                 self._send_json({"ok": True, "project": slug, "video": orig_name, "projects": list_projects()})
                 return
 
@@ -1179,6 +1417,8 @@ def make_handler(workdir: Path):
                 with STATE_LOCK:
                     JOB_STATE["last_output"] = rel_out
                     JOB_STATE["last_output_ts"] = mtime_out
+                    if not JOB_STATE["running"]:
+                        JOB_STATE["steps"] = empty_steps()
                 vid = find_project_video(pdir)
                 vname = vid.name if vid else slug
                 meta_p = pdir / ".project.json"
@@ -1198,6 +1438,8 @@ def make_handler(workdir: Path):
                 projects = list_projects()
                 current["slug"] = projects[0]["slug"] if projects else ""
                 with STATE_LOCK:
+                    if not JOB_STATE["running"]:
+                        JOB_STATE["steps"] = empty_steps()
                     if current["slug"]:
                         rel_out, mtime_out = find_project_output(workdir / current["slug"])
                         JOB_STATE["last_output"] = rel_out
@@ -1254,56 +1496,37 @@ def make_handler(workdir: Path):
                 self._send_json({"ok": True})
                 return
 
-            vid = find_project_video(pdir)
-            if parsed.path == "/api/dub_audio":
-                ok, msg, srt_file = validate_before_render(body, pdir)
-                if not ok or srt_file is None:
-                    self._send_json({"error": msg}, status=400)
-                    return
-                out_file = pdir / "dubbed_voice.mp3"
-                raw_rate = (body.get("rate") or "").strip() or "+0%"
-                vid_arg = str(vid) if vid and vid.exists() else "-"
-                cmd = [
+            def build_transcribe_step(cfg: dict, proj_dir: Path, video_file: Path) -> dict:
+                t_cmd = [
                     sys.executable,
-                    str(SCRIPTS_DIR / "dub.py"),
-                    vid_arg,
-                    str(srt_file),
-                    "--audio-only",
+                    str(SCRIPTS_DIR / "transcribe.py"),
+                    str(video_file),
                     "--output",
-                    str(out_file),
-                    "--voice",
-                    body.get("voice", "vi-VN-NamMinhNeural"),
-                    "--rate",
-                    raw_rate,
+                    str(proj_dir / "source.srt"),
+                    "--model",
+                    cfg.get("whisperModel") or cfg.get("model", "small"),
+                    "--device",
+                    cfg.get("device", "auto"),
                 ]
-                run_job(cmd, f"{pdir.name}/dubbed_voice.mp3", job_name="Xuất Audio Lồng Tiếng (.mp3)")
-                self._send_json({"started": True})
-                return
+                lang = (cfg.get("lang") if "lang" in cfg else cfg.get("src")) or ""
+                if lang:
+                    t_cmd += ["--lang", lang]
+                return {"step_key": "transcribe", "job_name": "Tách thoại (Whisper)", "cmd": t_cmd}
 
-            if not vid or not vid.exists():
-                self._send_json({"error": "Chưa có file video trong thư mục này."}, status=400)
-                return
-
-            if parsed.path == "/api/transcribe":
-                cmd = [sys.executable, str(SCRIPTS_DIR / "transcribe.py"), str(vid), "--output", str(pdir / "source.srt"), "--model", body.get("model", "small"), "--device", body.get("device", "auto")]
-                if body.get("lang"):
-                    cmd += ["--lang", body["lang"]]
-                run_job(cmd, job_name="Tách thoại (Whisper)")
-            elif parsed.path == "/api/translate":
-                src_srt = pdir / "source.srt"
-                if not src_srt.exists():
-                    self._send_json({"error": "Chưa có file thoại gốc (source.srt)! Hãy bấm 'Tách thoại (0 token)' trước."}, status=400)
-                    return
-                backend = body.get("backend", "gemini")
-                model = body.get("model", "gemini-3.5-flash-lite" if backend == "gemini" else "qwen2.5:7b")
-                genre = body.get("genre", "auto")
-                custom_prompt = (body.get("customPrompt") or "").strip()
-                cmd = [
+            def build_translate_step(cfg: dict, proj_dir: Path, skip_src_check: bool = False) -> tuple[bool, str, dict | None]:
+                src_srt = proj_dir / "source.srt"
+                if not skip_src_check and not src_srt.exists():
+                    return False, "Chưa có file thoại gốc (source.srt)! Hãy bấm 'Tách thoại' trước.", None
+                backend = (cfg.get("backend") or "gemini").strip()
+                model = (cfg.get("model") or ("gemini-3.5-flash-lite" if backend == "gemini" else "qwen2.5:7b")).strip()
+                genre = cfg.get("genre", "auto")
+                custom_prompt = (cfg.get("customPrompt") or "").strip()
+                tr_cmd = [
                     sys.executable,
                     str(SCRIPTS_DIR / "translate_srt.py"),
                     str(src_srt),
                     "--output",
-                    str(pdir / "vi.srt"),
+                    str(proj_dir / "vi.srt"),
                     "--backend",
                     backend,
                     "--model",
@@ -1312,44 +1535,105 @@ def make_handler(workdir: Path):
                     genre,
                 ]
                 if custom_prompt:
-                    cmd += ["--custom-prompt", custom_prompt]
-                if body.get("src"):
-                    cmd += ["--src", "zh-CN" if body["src"] == "zh" else body["src"]]
-                extra_env = {}
+                    tr_cmd += ["--custom-prompt", custom_prompt]
+                if cfg.get("src"):
+                    tr_cmd += ["--src", "zh-CN" if cfg["src"] == "zh" else cfg["src"]]
+                extra_env: dict[str, str] = {}
                 if backend == "gemini":
-                    keys = resolve_gemini_keys(body.get("apiKey") or "")
-                    ok, msg = check_gemini_cached(keys, model)
-                    if not ok:
-                        self._send_json({"error": msg}, status=400)
-                        return
+                    keys = resolve_gemini_keys(cfg.get("apiKey") or "")
+                    ok_k, msg_k = check_gemini_cached(keys, model)
+                    if not ok_k:
+                        return False, msg_k, None
                     extra_env["GEMINI_API_KEYS"] = ",".join(keys)
                     extra_env["GEMINI_API_KEY"] = keys[0]
-                run_job(cmd, extra_env=extra_env, job_name=f"Dịch phụ đề ({backend})")
+                return True, "OK", {"step_key": "translate", "job_name": f"Dịch phụ đề ({backend})", "cmd": tr_cmd, "extra_env": extra_env}
+
+            def build_export_step(mode: str, cfg: dict, proj_dir: Path, video_file: Path | None, skip_srt_check: bool = False) -> tuple[bool, str, dict | None]:
+                if skip_srt_check:
+                    srt_file = proj_dir / "vi.srt"
+                else:
+                    ok_r, msg_r, srt_file = validate_before_render(cfg, proj_dir)
+                    if not ok_r or srt_file is None:
+                        return False, msg_r, None
+                raw_rate = (cfg.get("rate") or "").strip() or "+0%"
+                if mode == "audio":
+                    out_file = proj_dir / "dubbed_voice.mp3"
+                    vid_arg = str(video_file) if video_file and video_file.exists() else "-"
+                    e_cmd = [
+                        sys.executable, str(SCRIPTS_DIR / "dub.py"), vid_arg, str(srt_file),
+                        "--audio-only", "--output", str(out_file),
+                        "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate,
+                    ]
+                    return True, "OK", {"step_key": "export", "job_name": "Xuất Audio MP3", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed_voice.mp3"}
+                if not video_file or not video_file.exists():
+                    return False, "Chưa có file video trong thư mục này.", None
+                if mode == "sub":
+                    out_file = proj_dir / "vietsub.mp4"
+                    e_cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--mask-mode", cfg.get("maskMode", "none")]
+                    if cfg.get("maskBox"):
+                        e_cmd += ["--mask-box", cfg["maskBox"]]
+                    return True, "OK", {"step_key": "export", "job_name": "Xuất VietSub MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/vietsub.mp4"}
+                out_file = proj_dir / "dubbed.mp4"
+                e_cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
+                if cfg.get("separateVocals"):
+                    e_cmd += ["--separate-vocals"]
+                if cfg.get("withSub"):
+                    e_cmd += ["--with-sub", "--mask-mode", cfg.get("maskMode", "none")]
+                    if cfg.get("maskBox"):
+                        e_cmd += ["--mask-box", cfg["maskBox"]]
+                return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
+
+            vid = find_project_video(pdir)
+            if parsed.path == "/api/dub_audio":
+                ok, msg, step = build_export_step("audio", body, pdir, vid)
+                if not ok or not step:
+                    self._send_json({"error": msg}, status=400)
+                    return
+                run_job(step["cmd"], step["output_path"], job_name=step["job_name"], step_key="export")
+                self._send_json({"started": True})
+                return
+
+            if not vid or not vid.exists():
+                self._send_json({"error": "Chưa có file video trong thư mục này."}, status=400)
+                return
+
+            if parsed.path == "/api/transcribe":
+                step = build_transcribe_step(body, pdir, vid)
+                run_job(step["cmd"], job_name=step["job_name"], step_key="transcribe")
+            elif parsed.path == "/api/translate":
+                ok, msg, step = build_translate_step(body, pdir)
+                if not ok or not step:
+                    self._send_json({"error": msg}, status=400)
+                    return
+                run_job(step["cmd"], extra_env=step.get("extra_env"), job_name=step["job_name"], step_key="translate")
             elif parsed.path == "/api/render_sub":
-                ok, msg, srt_file = validate_before_render(body, pdir)
-                if not ok or srt_file is None:
+                ok, msg, step = build_export_step("sub", body, pdir, vid)
+                if not ok or not step:
                     self._send_json({"error": msg}, status=400)
                     return
-                out_file = pdir / "vietsub.mp4"
-                cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(vid), str(srt_file), "--output", str(out_file), "--mask-mode", body.get("maskMode", "none")]
-                if body.get("maskBox"):
-                    cmd += ["--mask-box", body["maskBox"]]
-                run_job(cmd, f"{pdir.name}/vietsub.mp4", job_name="Xuất VietSub MP4")
+                run_job(step["cmd"], step["output_path"], job_name=step["job_name"], step_key="export")
             elif parsed.path == "/api/dub":
-                ok, msg, srt_file = validate_before_render(body, pdir)
-                if not ok or srt_file is None:
+                ok, msg, step = build_export_step("dub", body, pdir, vid)
+                if not ok or not step:
                     self._send_json({"error": msg}, status=400)
                     return
-                out_file = pdir / "dubbed.mp4"
-                raw_rate = (body.get("rate") or "").strip() or "+0%"
-                cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(vid), str(srt_file), "--output", str(out_file), "--voice", body.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
-                if body.get("separateVocals"):
-                    cmd += ["--separate-vocals"]
-                if body.get("withSub"):
-                    cmd += ["--with-sub", "--mask-mode", body.get("maskMode", "none")]
-                    if body.get("maskBox"):
-                        cmd += ["--mask-box", body["maskBox"]]
-                run_job(cmd, f"{pdir.name}/dubbed.mp4", job_name="Xuất Lồng Tiếng MP4")
+                run_job(step["cmd"], step["output_path"], job_name=step["job_name"], step_key="export")
+            elif parsed.path == "/api/run_all":
+                mode = (body.get("outputMode") or "dub").strip()
+                if mode not in ("dub", "sub", "audio"):
+                    mode = "dub"
+                s1 = build_transcribe_step(body, pdir, vid)
+                ok2, msg2, s2 = build_translate_step(body, pdir, skip_src_check=True)
+                if not ok2 or not s2:
+                    self._send_json({"error": msg2}, status=400)
+                    return
+                ok3, msg3, s3 = build_export_step(mode, body, pdir, vid, skip_srt_check=True)
+                if not ok3 or not s3:
+                    self._send_json({"error": msg3}, status=400)
+                    return
+                if not run_pipeline([s1, s2, s3], reset_all=True):
+                    self._send_json({"error": "Đang có tác vụ khác chạy, vui lòng đợi hoàn tất."}, status=409)
+                    return
             self._send_json({"started": True})
 
     return Handler
