@@ -10,12 +10,14 @@ Khi về nhà mở repo lên, chỉ cần chọn từng mục `[ ]` bên dưới
 - [ ] **Dịch khớp ngân sách thời gian (`Duration-aware Rewrite`)**
   - Tính ngân sách độ dài chữ cho từng câu dựa trên `slot_ms` (`next_start - start_ms`) ngay trong `translate_srt.py` hoặc trước bước `dub.py`.
   - Câu tiếng Việt nào vượt ngưỡng đọc tự nhiên (~`> 1.25x` tốc độ chuẩn) thì tự gọi Gemini viết gọn lại trước khi tạo giọng, tránh bị `atempo` tua nhanh giật cục lúc nhanh lúc chậm.
-- [ ] **Thêm Voice Tự Do bằng Gemini TTS (`gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts`)**
-  - *Lưu ý kỹ thuật*: Không dùng `gemini-omni-1.2-flash` vì đây là model tạo/sửa **video** (3–15s/clip), không phải model TTS cho SRT. Thay vào đó dùng **`gemini-3.8-flash-tts`** / **`gemini-3.8-flash-lite-tts`** (hỗ trợ chính thức tiếng Việt và tận dụng luôn pool `GEMINI_API_KEY` hiện có).
-  - Hỗ trợ 2 chế độ lồng tiếng mới bên cạnh `edge-tts`:
-    1. **Voice Design (mô tả giọng bằng text)**: gọi `POST /v1beta/voices` (`type="prompted"`, lưu `voice_id`) để tạo chất giọng tùy ý (trầm ấm kể chuyện, trẻ trung review, v.v.) và giữ đồng nhất cho cả video.
-    2. **Voice Replication / Remixing (tùy chọn nâng cao)**: nhân bản giọng từ đoạn audio mẫu hoặc tinh chỉnh giọng có sẵn + truyền cảm xúc từng câu qua `speech_metadata`.
-  - Thêm dropdown chọn **Engine giọng đọc** (`Edge-TTS (Miễn phí không giới hạn)` / `Gemini 3.8 Flash-Lite TTS` / `Gemini 3.8 Flash TTS`) + ô nhập mô tả giọng & nút nghe thử (`sample_audio`) trên Web UI.
+- [ ] **Thêm Voice Tự Do & Clone Giọng Local bằng `OmniVoice` (engine của VoiceStudio)**
+  - Model chuẩn là **`OmniVoice`** (`k2-fsa/OmniVoice` hoặc bản fine-tune tiếng Việt như `splendor1811/omnivoice-vietnamese`) — chạy **100% local** trên GPU NVIDIA (khoảng 4–8GB VRAM), license Apache 2.0, không lo giới hạn API.
+  - Mở khóa 2 tính năng ăn tiền cho lồng tiếng:
+    1. **Voice Design tự do**: mô tả giọng bằng thuộc tính (giới tính, độ tuổi, ngữ điệu) để tạo giọng đọc riêng không đụng hàng với Edge-TTS.
+    2. **Zero-shot Voice Cloning xuyên ngôn ngữ**: trích 5–10s giọng gốc của nhân vật trong video (hoặc nạp file mẫu) → cho đọc tiếng Việt bằng chính chất giọng đó.
+  - Tích hợp làm engine tùy chọn trong `dub.py` + dropdown chọn Engine trên Web UI: `Edge-TTS (Nhanh/Nhẹ)` · `OmniVoice (Local AI / Clone giọng)` · `Gemini 3.8 TTS (Cloud Voice Design)`.
+- [ ] **Tùy chọn Cloud Voice Design nhẹ cho máy yếu (`gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts`)**
+  - Dành cho trường hợp máy không có GPU/VRAM để chạy `OmniVoice`: tận dụng luôn `GEMINI_API_KEY` hiện có gọi `POST /v1beta/voices` (`type="prompted"`) + `speech_metadata` để tạo giọng tiếng Việt tự do theo prompt.
 - [ ] **Tách Vocal 1 lần dùng chung cho cả `transcribe.py` và `dub.py`**
   - Khi bật chế độ video nhạc nền to, chạy `demucs` 1 lần để cache `vocals.wav` + `no_vocals.wav` trong thư mục project.
   - `transcribe.py` nghe trên `vocals.wav` (giảm rớt thoại/nghe nhầm chữ do BGM), sau đó `dub.py` tái sử dụng thẳng `no_vocals.wav` khỏi tách lại lần 2.
