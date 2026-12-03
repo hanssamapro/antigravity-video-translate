@@ -15,7 +15,7 @@ import webbrowser
 from pathlib import Path
 
 from common import SrtEntry, ffmpeg_exe, format_srt, parse_srt
-from translate_srt import check_gemini_key
+from translate_srt import check_gemini_keys, collect_gemini_keys, mask_key, parse_api_keys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 STATE_LOCK = threading.Lock()
@@ -33,16 +33,16 @@ JOB_STATE = {
     "exit_code": None,
 }
 PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
-GEMINI_CHECK_CACHE: dict[tuple[str, str], tuple[float, bool, str]] = {}
+GEMINI_CHECK_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, bool, str]] = {}
 
 
-def check_gemini_cached(api_key: str, model: str) -> tuple[bool, str]:
+def check_gemini_cached(keys: list[str], model: str) -> tuple[bool, str]:
     now = time.time()
-    ck = (api_key, model)
+    ck = (tuple(keys), model)
     cached = GEMINI_CHECK_CACHE.get(ck)
     if cached and (now - cached[0]) < 300:
         return cached[1], cached[2]
-    ok, msg = check_gemini_key(api_key, model)
+    ok, msg, _ = check_gemini_keys(keys, model)
     if ok:
         GEMINI_CHECK_CACHE[ck] = (now, ok, msg)
     return ok, msg
@@ -278,9 +278,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="gemini-pro-latest">gemini-pro-latest (Chất lượng cao)</option>
             </select>
           </label>
-          <label id="geminiKeyWrap">Gemini API Key
-            <input type="password" id="geminiKey" placeholder="Dán AIza... (tự lưu cục bộ)" style="width:185px" />
+          <label id="geminiKeyWrap">Gemini API Key (hoặc nhiều key cách nhau dấu phẩy)
+            <input type="password" id="geminiKey" placeholder="Dán AIza... hoặc nạp file .env" style="width:205px" />
           </label>
+          <input type="file" id="envFileInput" accept=".env,.txt,.json" style="display:none;" onchange="uploadEnvFile()" />
+          <button id="uploadEnvBtn" class="secondary" type="button" onclick="document.getElementById('envFileInput').click()" style="margin-top:16px;">Nạp file .env</button>
           <button id="checkGeminiBtn" class="secondary" type="button" onclick="checkGeminiApi()" style="margin-top:16px;">Kiểm tra Key</button>
           <span id="apiCheckStatus" class="pill" style="margin-top:16px;display:none;"></span>
           <label id="ollamaModelWrap" style="display:none;">Ollama model
@@ -448,9 +450,43 @@ function toggleTranslateFields() {
   const b = document.getElementById('trBackend').value;
   document.getElementById('geminiModelWrap').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('geminiKeyWrap').style.display = b === 'gemini' ? '' : 'none';
+  document.getElementById('uploadEnvBtn').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('checkGeminiBtn').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('ollamaModelWrap').style.display = b === 'ollama' ? '' : 'none';
   document.getElementById('genreWrap').style.display = (b === 'gemini' || b === 'ollama') ? '' : 'none';
+}
+
+async function uploadEnvFile() {
+  const input = document.getElementById('envFileInput');
+  const f = input.files[0];
+  if (!f) return;
+  const text = await f.text();
+  const pill = document.getElementById('apiCheckStatus');
+  pill.style.display = 'inline-block';
+  pill.style.color = '';
+  pill.textContent = 'Đang nạp ' + f.name + '...';
+  try {
+    const r = await fetch('/api/upload_env', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        filename: f.name,
+        content: text,
+        model: document.getElementById('geminiModel').value
+      })
+    });
+    const data = await r.json();
+    pill.textContent = data.ok ? (data.summary || (data.count + ' keys OK ✓')) : (data.error || 'Lỗi nạp file');
+    pill.style.color = data.ok ? '#4ade80' : '#f87171';
+    if (data.ok) {
+      document.getElementById('geminiKey').value = '';
+      document.getElementById('geminiKey').placeholder = 'Đã nạp ' + data.count + ' key từ ' + f.name;
+    } else {
+      alert(data.error || 'Không tìm thấy Gemini API key nào trong file.');
+    }
+  } finally {
+    input.value = '';
+  }
 }
 
 async function checkGeminiApi() {
@@ -466,7 +502,7 @@ async function checkGeminiApi() {
     })
   });
   const data = await r.json();
-  pill.textContent = data.ok ? 'API OK ✓' : 'Lỗi Key ✗';
+  pill.textContent = data.ok ? (data.short || 'API OK ✓') : 'Lỗi Key ✗';
   pill.style.color = data.ok ? '#4ade80' : '#f87171';
   if (!data.ok) alert(data.error || data.message || 'API Key không hợp lệ');
 }
@@ -608,8 +644,12 @@ setInterval(async () => {
 
     if (!keyInitialized) {
       keyInitialized = true;
-      if (st.has_gemini_key) {
-        document.getElementById('geminiKey').placeholder = 'Đã lưu sẵn key (để trống = dùng key cũ)';
+      if (st.gemini_key_count > 0) {
+        document.getElementById('geminiKey').placeholder = 'Đã nạp ' + st.gemini_key_count + ' key (để trống = dùng lại)';
+        const pill = document.getElementById('apiCheckStatus');
+        pill.style.display = 'inline-block';
+        pill.style.color = '#38bdf8';
+        pill.textContent = st.gemini_key_count + ' key sẵn sàng';
       }
     }
     if (st.video && document.getElementById('videoPathPill').textContent === 'Chưa có video') {
@@ -680,17 +720,27 @@ def make_handler(workdir: Path):
                 JOB_STATE["last_output"] = rel_out
                 JOB_STATE["last_output_ts"] = mtime_out
 
-    def resolve_gemini_key(supplied: str = "") -> str:
+    def resolve_gemini_keys(supplied: str = "") -> list[str]:
+        keys_file = workdir / ".gemini_keys.json"
         key_file = workdir / ".gemini_key"
         cleaned = (supplied or "").strip()
         if cleaned:
-            key_file.write_text(cleaned, encoding="utf-8")
-            return cleaned
+            parsed = parse_api_keys(cleaned)
+            if parsed:
+                keys_file.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+                return parsed
+        if keys_file.exists():
+            try:
+                saved = json.loads(keys_file.read_text(encoding="utf-8"))
+                if isinstance(saved, list) and saved:
+                    return [str(k).strip() for k in saved if str(k).strip()]
+            except Exception:
+                pass
         if key_file.exists():
-            saved = key_file.read_text(encoding="utf-8").strip()
-            if saved:
-                return saved
-        return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+            saved_one = parse_api_keys(key_file.read_text(encoding="utf-8"))
+            if saved_one:
+                return saved_one
+        return collect_gemini_keys()
 
     def validate_before_render(body: dict) -> tuple[bool, str, Path | None]:
         vi_srt = work / "vi.srt"
@@ -703,8 +753,8 @@ def make_handler(workdir: Path):
         backend = (body.get("backend") or "gemini").strip()
         if backend == "gemini":
             model = (body.get("model") or "gemini-3.5-flash-lite").strip()
-            api_key = resolve_gemini_key(body.get("apiKey") or "")
-            ok, msg = check_gemini_cached(api_key, model)
+            keys = resolve_gemini_keys(body.get("apiKey") or "")
+            ok, msg = check_gemini_cached(keys, model)
             if not ok:
                 return False, f"Kiểm tra API trước khi render thất bại: {msg}", None
             meta_file = work / ".srt_meta.json"
@@ -752,9 +802,9 @@ def make_handler(workdir: Path):
                     payload = dict(JOB_STATE)
                 if payload.get("running") and payload.get("started_at"):
                     payload["elapsed_s"] = round(max(0.0, time.time() - float(payload["started_at"])), 1)
-                key_file = workdir / ".gemini_key"
-                has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or (key_file.exists() and key_file.read_text(encoding="utf-8").strip()))
-                payload["has_gemini_key"] = has_key
+                keys = resolve_gemini_keys()
+                payload["has_gemini_key"] = bool(keys)
+                payload["gemini_key_count"] = len(keys)
                 payload["video"] = str(current["video"].name) if current["video"] and current["video"].exists() else ""
                 self._send_json(payload)
                 return
@@ -843,11 +893,34 @@ def make_handler(workdir: Path):
                 return
 
             body = self._read_json()
+            if parsed.path == "/api/upload_env":
+                content = body.get("content") or ""
+                model = (body.get("model") or "gemini-3.5-flash-lite").strip()
+                parsed_keys = parse_api_keys(content)
+                if not parsed_keys:
+                    self._send_json({"ok": False, "error": "Không tìm thấy Gemini API key nào trong file."}, status=400)
+                    return
+                (workdir / ".gemini_keys.json").write_text(json.dumps(parsed_keys, ensure_ascii=False, indent=2), encoding="utf-8")
+                ok, msg, valid_keys = check_gemini_keys(parsed_keys, model=model)
+                if ok:
+                    GEMINI_CHECK_CACHE[(tuple(parsed_keys), model)] = (time.time(), ok, msg)
+                masked = ", ".join(mask_key(k) for k in parsed_keys[:4]) + ("..." if len(parsed_keys) > 4 else "")
+                append_log(f"Đã nạp {len(parsed_keys)} key từ file {body.get('filename', '.env')} ({masked}) -> {msg}")
+                self._send_json({
+                    "ok": ok,
+                    "count": len(parsed_keys),
+                    "valid_count": len(valid_keys),
+                    "summary": f"{len(valid_keys)}/{len(parsed_keys)} keys OK ✓" if ok else msg,
+                    "error": "" if ok else msg,
+                }, status=200 if ok else 400)
+                return
+
             if parsed.path == "/api/check_gemini":
                 model = (body.get("model") or "gemini-3.5-flash-lite").strip()
-                api_key = resolve_gemini_key(body.get("apiKey") or "")
-                ok, msg = check_gemini_cached(api_key, model)
-                self._send_json({"ok": ok, "message": msg, "error": "" if ok else msg}, status=200 if ok else 400)
+                keys = resolve_gemini_keys(body.get("apiKey") or "")
+                ok, msg = check_gemini_cached(keys, model)
+                short_msg = msg.replace("Gemini API OK: ", "") + " ✓" if ok else msg
+                self._send_json({"ok": ok, "message": msg, "short": short_msg, "error": "" if ok else msg}, status=200 if ok else 400)
                 return
 
             vid = current["video"]
@@ -921,12 +994,13 @@ def make_handler(workdir: Path):
                     cmd += ["--src", "zh-CN" if body["src"] == "zh" else body["src"]]
                 extra_env = {}
                 if backend == "gemini":
-                    api_key = resolve_gemini_key(body.get("apiKey") or "")
-                    ok, msg = check_gemini_cached(api_key, model)
+                    keys = resolve_gemini_keys(body.get("apiKey") or "")
+                    ok, msg = check_gemini_cached(keys, model)
                     if not ok:
                         self._send_json({"error": msg}, status=400)
                         return
-                    extra_env["GEMINI_API_KEY"] = api_key
+                    extra_env["GEMINI_API_KEYS"] = ",".join(keys)
+                    extra_env["GEMINI_API_KEY"] = keys[0]
                 run_job(cmd, extra_env=extra_env, job_name=f"Dịch phụ đề ({backend})")
             elif parsed.path == "/api/render_sub":
                 ok, msg, srt_file = validate_before_render(body)

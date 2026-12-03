@@ -10,6 +10,7 @@ Backends:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -18,6 +19,107 @@ import urllib.request
 from pathlib import Path
 
 from common import SrtEntry, emit_progress, format_srt, parse_srt
+
+
+def mask_key(key: str) -> str:
+    k = key.strip()
+    if len(k) <= 10:
+        return "***"
+    return f"{k[:6]}...{k[-4:]}"
+
+
+def parse_api_keys(raw_text: str) -> list[str]:
+    """Extract unique Gemini API keys from .env, .txt, CSV, or JSON content."""
+    text = (raw_text or "").strip().lstrip("\ufeff")
+    if not text:
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add_key(val: str) -> None:
+        v = val.strip().strip('"').strip("'").strip()
+        if not v or v.startswith("#"):
+            return
+        if v not in seen:
+            seen.add(v)
+            found.append(v)
+
+    # Support JSON array / {"keys": [...]}
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, str):
+                        add_key(item)
+                return found
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str):
+                                add_key(item)
+                    elif isinstance(v, str) and ("GEMINI" in k.upper() or "GOOGLE" in k.upper() or "KEY" in k.upper()):
+                        for part in re.split(r"[,;\s]+", v):
+                            add_key(part)
+                if found:
+                    return found
+        except Exception:
+            pass
+
+    for line in text.splitlines():
+        ln = line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.lower().startswith("export "):
+            ln = ln[7:].strip()
+        if "=" in ln:
+            var, val = ln.split("=", 1)
+            var_u = var.strip().upper()
+            # Strip inline comments if value isn't quoted
+            val_s = val.strip()
+            if val_s and val_s[0] in ('"', "'") and val_s.count(val_s[0]) >= 2:
+                q = val_s[0]
+                val_s = val_s[1 : val_s.index(q, 1)]
+            elif " #" in val_s:
+                val_s = val_s.split(" #", 1)[0].strip()
+            if any(tok in var_u for tok in ("GEMINI", "GOOGLE_API", "API_KEY")):
+                for part in re.split(r"[,;\s]+", val_s):
+                    add_key(part)
+            else:
+                for m in re.findall(r"AIza[0-9A-Za-z_-]{20,}", val_s):
+                    add_key(m)
+        else:
+            for part in re.split(r"[,;\s]+", ln):
+                add_key(part)
+    return found
+
+
+def collect_gemini_keys(api_key: str | None = None, env_file: str | None = None) -> list[str]:
+    """Collect unique Gemini keys from explicit arg, .env file, and environment."""
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def extend(items: list[str]) -> None:
+        for k in items:
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+
+    if api_key:
+        extend(parse_api_keys(api_key))
+    if env_file and Path(env_file).is_file():
+        extend(parse_api_keys(Path(env_file).read_text(encoding="utf-8", errors="replace")))
+
+    for env_name in ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        if os.environ.get(env_name):
+            extend(parse_api_keys(os.environ[env_name]))
+    for env_name, env_val in sorted(os.environ.items()):
+        up = env_name.upper()
+        if (up.startswith("GEMINI_API_KEY") or up.startswith("GOOGLE_API_KEY")) and env_val:
+            extend(parse_api_keys(env_val))
+    return keys
 
 
 def _gtx_translate(text: str, src: str, dest: str, timeout: int = 12) -> str:
@@ -89,26 +191,41 @@ def _llm_chat(url: str, headers: dict[str, str], model: str, prompt: str) -> str
 
 
 def check_gemini_key(api_key: str | None, model: str = "gemini-3.5-flash-lite", timeout: int = 8) -> tuple[bool, str]:
-    """Validate Gemini API key & model availability using lightweight model metadata GET."""
-    key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
-    if not key:
-        return False, "Chưa có Gemini API Key! Hãy dán key (AIza...) vào ô Gemini API Key."
+    """Validate one or more Gemini API keys and return (any_ok, summary)."""
+    ok, msg, _ = check_gemini_keys(collect_gemini_keys(api_key), model=model, timeout=timeout)
+    return ok, msg
+
+
+def check_gemini_keys(keys: list[str], model: str = "gemini-3.5-flash-lite", timeout: int = 8) -> tuple[bool, str, list[str]]:
+    """Validate a list of Gemini API keys; returns (any_ok, message, valid_keys)."""
+    if not keys:
+        return False, "Chưa có Gemini API Key! Hãy dán key (AIza...) hoặc nạp file .env.", []
     chosen_model = (model or "gemini-3.5-flash-lite").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(chosen_model)}?key={urllib.parse.quote(key)}"
-    req = urllib.request.Request(url, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return True, f"Gemini API OK ({data.get('displayName') or chosen_model})"
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
+    valid: list[str] = []
+    errors: list[str] = []
+    for k in keys:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(chosen_model)}?key={urllib.parse.quote(k)}"
+        req = urllib.request.Request(url, method="GET")
         try:
-            err_msg = json.loads(err_body).get("error", {}).get("message") or err_body[:240]
-        except Exception:
-            err_msg = err_body[:240]
-        return False, f"Gemini API từ chối (HTTP {exc.code}): {err_msg}"
-    except Exception as exc:
-        return False, f"Không kết nối được Gemini API: {exc}"
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                json.loads(resp.read().decode("utf-8"))
+            valid.append(k)
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_msg = json.loads(err_body).get("error", {}).get("message") or err_body[:160]
+            except Exception:
+                err_msg = err_body[:160]
+            errors.append(f"{mask_key(k)}: HTTP {exc.code} ({err_msg})")
+        except Exception as exc:
+            errors.append(f"{mask_key(k)}: {exc}")
+
+    if valid:
+        summary = f"Gemini API OK: {len(valid)}/{len(keys)} key sẵn sàng"
+        if errors:
+            summary += f" (lỗi {len(errors)} key: {errors[0]})"
+        return True, summary, valid
+    return False, f"Tất cả {len(keys)} key đều lỗi — {errors[0]}", []
 
 
 def _extract_json_mapping(raw: str) -> dict:
@@ -123,16 +240,18 @@ def translate_gemini(
     model: str,
     genre: str,
     api_key: str | None = None,
+    env_file: str | None = None,
     batch_size: int = 60,
 ) -> list[SrtEntry]:
-    key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
-    if not key:
-        sys.exit("Chưa có GEMINI_API_KEY! Hãy nhập API Key trên Web UI hoặc truyền --api-key.")
+    keys = collect_gemini_keys(api_key, env_file)
+    if not keys:
+        sys.exit("Chưa có GEMINI_API_KEY! Hãy nhập API Key hoặc nạp file .env trên Web UI.")
 
+    print(f"Loaded {len(keys)} Gemini API key(s) for failover pool.", flush=True)
     chosen_model = (model or "gemini-3.5-flash-lite").strip()
     fallback_model = "gemini-3.5-flash-lite"
 
-    def build_url(m: str) -> str:
+    def build_url(m: str, key: str) -> str:
         return f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(m)}:generateContent?key={urllib.parse.quote(key)}"
 
     system_instruction = (
@@ -147,6 +266,8 @@ def translate_gemini(
 
     out: list[SrtEntry] = []
     prev_context: list[dict[str, str]] = []
+    dead_keys: set[str] = set()
+    key_idx = 0
 
     for i in range(0, len(entries), batch_size):
         chunk = entries[i : i + batch_size]
@@ -175,28 +296,68 @@ def translate_gemini(
 
         raw_resp = ""
         active_model = chosen_model
-        for attempt in range(3):
-            try:
-                req = urllib.request.Request(build_url(active_model), data=req_body, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                raw_resp = data["candidates"][0]["content"]["parts"][0]["text"]
+        last_err = ""
+        max_rounds = 2
+        succeeded = False
+
+        for round_no in range(max_rounds):
+            live_keys = [k for k in keys if k not in dead_keys]
+            if not live_keys:
                 break
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")
-                if exc.code == 404 and active_model != fallback_model:
-                    print(f"Model '{active_model}' không khả dụng (404), tự động chuyển sang '{fallback_model}'...")
-                    active_model = fallback_model
-                    continue
-                if exc.code in (429, 503) and attempt < 2:
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                sys.exit(f"Gemini API lỗi HTTP {exc.code}: {err_body[:400]}")
-            except Exception as exc:
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                sys.exit(f"Lỗi kết nối Gemini API: {exc}")
+            for _ in range(len(live_keys)):
+                # Advance to next non-dead key
+                while keys[key_idx % len(keys)] in dead_keys:
+                    key_idx = (key_idx + 1) % len(keys)
+                cur_key = keys[key_idx % len(keys)]
+                key_label = f"Key #{(key_idx % len(keys)) + 1} ({mask_key(cur_key)})"
+                try:
+                    req = urllib.request.Request(
+                        build_url(active_model, cur_key),
+                        data=req_body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    raw_resp = data["candidates"][0]["content"]["parts"][0]["text"]
+                    succeeded = True
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    if exc.code == 404 and active_model != fallback_model:
+                        print(f"Model '{active_model}' không khả dụng (404), tự chuyển sang '{fallback_model}'...", flush=True)
+                        active_model = fallback_model
+                        # Retry same key with fallback model immediately
+                        try:
+                            req = urllib.request.Request(build_url(active_model, cur_key), data=req_body, headers={"Content-Type": "application/json"}, method="POST")
+                            with urllib.request.urlopen(req, timeout=120) as resp:
+                                data = json.loads(resp.read().decode("utf-8"))
+                            raw_resp = data["candidates"][0]["content"]["parts"][0]["text"]
+                            succeeded = True
+                            break
+                        except urllib.error.HTTPError as exc2:
+                            exc = exc2
+                            err_body = exc2.read().decode("utf-8", errors="replace")
+                    last_err = f"{key_label} HTTP {exc.code}: {err_body[:240]}"
+                    if exc.code in (400, 401, 403):
+                        print(f"{key_label} không hợp lệ/bị khóa (HTTP {exc.code}) -> bỏ qua key này.", flush=True)
+                        dead_keys.add(cur_key)
+                    else:
+                        print(f"{key_label} bị nghẽn/lỗi (HTTP {exc.code}) -> xoay sang key tiếp theo...", flush=True)
+                    key_idx = (key_idx + 1) % len(keys)
+                except Exception as exc:
+                    last_err = f"{key_label}: {exc}"
+                    print(f"{key_label} lỗi kết nối ({exc}) -> xoay sang key tiếp theo...", flush=True)
+                    key_idx = (key_idx + 1) % len(keys)
+
+            if succeeded:
+                break
+            if round_no + 1 < max_rounds and any(k not in dead_keys for k in keys):
+                emit_progress(pct, "Các key tạm nghẽn, đang chờ 3s rồi thử lại...")
+                time.sleep(3.0)
+
+        if not succeeded:
+            sys.exit(f"Tất cả Gemini API key đều thất bại/nghẽn. Chi tiết cuối: {last_err}")
 
         mapping = _extract_json_mapping(raw_resp)
         chunk_out: list[SrtEntry] = []
@@ -256,13 +417,14 @@ def main() -> None:
     ap.add_argument("--dest", default="vi", help="Target language code for Google backend")
     ap.add_argument("--model", default="gemini-3.5-flash-lite", help="Model name for gemini/ollama/openai backend")
     ap.add_argument("--genre", default="đời thường / ngôn tình / drama (xưng hô anh - em tự nhiên)", help="Tone/genre hint for AI translation")
-    ap.add_argument("--api-key", default=None, help="API key for Gemini (or set GEMINI_API_KEY)")
+    ap.add_argument("--api-key", default=None, help="One or multiple comma-separated Gemini API keys")
+    ap.add_argument("--env-file", default=None, help="Path to .env or .txt file containing Gemini API key(s)")
     ap.add_argument("--base-url", default=None, help="Custom OpenAI-compatible base URL")
-    ap.add_argument("--check-only", action="store_true", help="Only verify Gemini API key and exit")
+    ap.add_argument("--check-only", action="store_true", help="Only verify Gemini API key(s) and exit")
     args = ap.parse_args()
 
     if args.check_only:
-        ok, msg = check_gemini_key(args.api_key, args.model)
+        ok, msg, _ = check_gemini_keys(collect_gemini_keys(args.api_key, args.env_file), args.model)
         print(msg)
         if not ok:
             sys.exit(1)
@@ -277,7 +439,7 @@ def main() -> None:
         sys.exit(f"No subtitle entries found in {src_path}")
 
     if args.backend == "gemini":
-        translated = translate_gemini(entries, args.model, args.genre, args.api_key)
+        translated = translate_gemini(entries, args.model, args.genre, args.api_key, args.env_file)
     elif args.backend == "google":
         translated = translate_google(entries, args.src, args.dest)
     else:
