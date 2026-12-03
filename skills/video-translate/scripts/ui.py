@@ -153,15 +153,33 @@ def _measure_sub_band_in_frame(frame: bytes, scan_w: int, scan_h: int) -> list[t
         else:
             bands.append([item])
 
-    out: list[tuple[int, int, int, int, int]] = []
+    # Convert tightly grouped single lines, then merge stacked 2-3 line wrapped subtitles
+    single_lines: list[tuple[int, int, int, int, int]] = []
     for band in bands:
         r0, r1 = band[0][0], band[-1][0]
         band_h = r1 - r0 + 1
-        if band_h < 3 or band_h > int(scan_h * 0.35):
+        if band_h < 3 or band_h > int(scan_h * 0.30):
             continue
         x0 = min(b[1] for b in band)
         x1 = max(b[2] for b in band)
-        out.append((r0, r1, x0, x1, sum(b[3] for b in band)))
+        single_lines.append((r0, r1, x0, x1, sum(b[3] for b in band)))
+
+    if not single_lines:
+        return []
+
+    # Merge vertically adjacent subtitle lines that belong to the same wrapped caption block
+    multi_gap = max(8, int(scan_h * 0.12))
+    out: list[tuple[int, int, int, int, int]] = [single_lines[0]]
+    for ln in single_lines[1:]:
+        pr0, pr1, px0, px1, ptog = out[-1]
+        r0, r1, x0, x1, tog = ln
+        p_cx = (px0 + px1) / 2.0
+        c_cx = (x0 + x1) / 2.0
+        horiz_aligned = abs(p_cx - c_cx) <= scan_w * 0.22 or (min(px1, x1) > max(px0, x0))
+        if (r0 - pr1) <= multi_gap and horiz_aligned and (r1 - pr0 + 1) <= int(scan_h * 0.48):
+            out[-1] = (pr0, r1, min(px0, x0), max(px1, x1), ptog + tog)
+        else:
+            out.append(ln)
     return out
 
 
@@ -202,8 +220,22 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
             pass
     max_cue_len = max((w[2] for w in srt_windows), default=0)
 
+    def band_score(r0: int, r1: int, x0: int, x1: int, sw: int, sh: int, toggles: int, srt_bonus: float = 1.0) -> float:
+        w_span = x1 - x0
+        h_span = (r1 - r0 + 1) * (sw / max(1.0, width)) * (height * h_frac / max(1.0, sh))
+        center_x = (x0 + x1) / (2.0 * sw)
+        center_y = y_frac + ((r0 + r1) / (2.0 * sh)) * h_frac
+        center_bonus = 1.20 if 0.30 <= center_x <= 0.70 else 0.70
+        y_bonus = 1.20 if center_y >= 0.75 else 0.75
+        # Score accounts for both horizontal width and vertical height (wrapped 2-line subs)
+        return (w_span + h_span * 1.45) * center_bonus * y_bonus * srt_bonus + min(15.0, toggles * 0.1)
+
     best_score = -1.0
     best_t = min(2.0, dur_s * 0.5)
+    widest_score = -1.0
+    widest_t = best_t
+    tallest_score = -1.0
+    tallest_t = best_t
     best_norm_glyphs: tuple[float, float, float, float] | None = None
 
     for fi in range(n_frames):
@@ -212,21 +244,25 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
             break
         frame = raw[fi * frame_bytes : (fi + 1) * frame_bytes]
         for r0, r1, x0, x1, total_toggles in _measure_sub_band_in_frame(frame, scan_w, scan_h):
-            w_span = x1 - x0
-            center_x = (x0 + x1) / (2.0 * scan_w)
-            center_y = y_frac + ((r0 + r1) / (2.0 * scan_h)) * h_frac
-            center_bonus = 1.20 if 0.30 <= center_x <= 0.70 else 0.70
-            y_bonus = 1.20 if center_y >= 0.78 else 0.75
             srt_bonus = 1.0
             if max_cue_len > 0:
                 for st_s, en_s, clen in srt_windows:
                     if st_s <= t_s <= en_s:
                         srt_bonus = 1.0 + 0.35 * (clen / max_cue_len)
                         break
-            score = w_span * center_bonus * y_bonus * srt_bonus + min(15.0, total_toggles * 0.1)
+            score = band_score(r0, r1, x0, x1, scan_w, scan_h, total_toggles, srt_bonus)
+            clamped_t = round(min(max(0.0, t_s), max(0.0, dur_s - 0.1)), 2)
+            w_metric = (x1 - x0) * (1.20 if 0.30 <= ((x0 + x1) / (2.0 * scan_w)) <= 0.70 else 0.70)
+            h_metric = (r1 - r0 + 1) * (1.20 if 0.30 <= ((x0 + x1) / (2.0 * scan_w)) <= 0.70 else 0.70) + (x1 - x0) * 0.25
+            if w_metric > widest_score:
+                widest_score = w_metric
+                widest_t = clamped_t
+            if h_metric > tallest_score:
+                tallest_score = h_metric
+                tallest_t = clamped_t
             if score > best_score:
                 best_score = score
-                best_t = round(min(max(0.0, t_s), max(0.0, dur_s - 0.1)), 2)
+                best_t = clamped_t
                 best_norm_glyphs = (
                     x0 / scan_w,
                     y_frac + (r0 / scan_h) * h_frac,
@@ -238,8 +274,11 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
         longest_cue = max(srt_windows, key=lambda w: w[2])
         best_t = round((longest_cue[0] + longest_cue[1]) / 2.0, 2)
 
-    # Pass 2: refine exact glyph bounds at 640px across best visual frame and longest SRT cue midpoints
-    probe_times = [best_t]
+    # Pass 2: refine exact glyph bounds at 640px across best, widest, tallest, and top SRT cues
+    probe_times: list[float] = []
+    for cand_t in [best_t, widest_t, tallest_t]:
+        if all(abs(cand_t - pt) > 0.3 for pt in probe_times):
+            probe_times.append(cand_t)
     if srt_windows:
         for st_s, en_s, _ in sorted(srt_windows, key=lambda w: w[2], reverse=True)[:5]:
             mid_t = round((st_s + en_s) / 2.0, 2)
@@ -249,7 +288,8 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
     hi_w = min(width, 640)
     hi_h = max(48, int(round((height * h_frac / max(1, width)) * hi_w)) & ~1)
     vf_hi = f"crop=w=iw:h=trunc(ih*{h_frac}/2)*2:x=0:y=trunc(ih*{y_frac}/2)*2,scale={hi_w}:{hi_h},format=gray"
-    best_p2_span = -1.0
+    best_p2_score = -1.0
+    p2_boxes: list[tuple[float, tuple[float, float, float, float]]] = []
     for pt in probe_times:
         p2 = subprocess.run(
             [ffmpeg_exe(), "-v", "error", "-ss", f"{pt:.3f}", "-i", str(video), "-frames:v", "1", "-vf", vf_hi, "-f", "rawvideo", "pipe:1"],
@@ -262,24 +302,27 @@ def detect_longest_subtitle(video: Path, src_srt: Path | None = None) -> dict:
         bands2 = _measure_sub_band_in_frame(raw2[: hi_w * hi_h], hi_w, hi_h)
         if not bands2:
             continue
-        cand = max(
-            bands2,
-            key=lambda b: (b[3] - b[2]) * (1.25 if 0.30 <= ((b[2] + b[3]) / (2.0 * hi_w)) <= 0.70 else 0.70) * (1.20 if (y_frac + ((b[0] + b[1]) / (2.0 * hi_h)) * h_frac) >= 0.78 else 0.75),
-        )
-        r0, r1, x0, x1, _ = cand
-        cy = y_frac + ((r0 + r1) / (2.0 * hi_h)) * h_frac
-        cx = (x0 + x1) / (2.0 * hi_w)
-        c_score = (x1 - x0) * (1.25 if 0.30 <= cx <= 0.70 else 0.70) * (1.20 if cy >= 0.78 else 0.75)
-        if c_score > best_p2_span:
-            best_p2_span = c_score
+        cand = max(bands2, key=lambda b: band_score(b[0], b[1], b[2], b[3], hi_w, hi_h, b[4]))
+        r0, r1, x0, x1, tog2 = cand
+        c_score = band_score(r0, r1, x0, x1, hi_w, hi_h, tog2)
+        gbox = (x0 / hi_w, y_frac + (r0 / hi_h) * h_frac, x1 / hi_w, y_frac + ((r1 + 1) / hi_h) * h_frac)
+        p2_boxes.append((c_score, gbox))
+        if c_score > best_p2_score:
+            best_p2_score = c_score
             best_t = pt
             best_score = max(best_score, c_score)
-            best_norm_glyphs = (
-                x0 / hi_w,
-                y_frac + (r0 / hi_h) * h_frac,
-                x1 / hi_w,
-                y_frac + ((r1 + 1) / hi_h) * h_frac,
-            )
+            best_norm_glyphs = gbox
+
+    # Union high-confidence subtitle bounds in the same bottom subtitle zone so 1-line max width and 2-line max height are both covered
+    if best_norm_glyphs is not None and len(p2_boxes) > 1:
+        bx0, by0, bx1, by1 = best_norm_glyphs
+        for sc, (gx0, gy0, gx1, gy1) in p2_boxes:
+            if sc >= best_p2_score * 0.72 and gy1 >= by0 - 0.12 and gy0 <= by1 + 0.06:
+                bx0 = min(bx0, gx0)
+                by0 = min(by0, gy0)
+                bx1 = max(bx1, gx1)
+                by1 = max(by1, gy1)
+        best_norm_glyphs = (bx0, by0, bx1, by1)
 
     if best_norm_glyphs is not None:
         gx0, gy0, gx1, gy1 = best_norm_glyphs
