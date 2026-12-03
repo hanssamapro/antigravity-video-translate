@@ -145,7 +145,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Video Translate Studio — VietSub &amp; Lồng Tiếng</title>
+<title>Video Translate Studio</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -155,7 +155,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --border-soft: rgba(148, 163, 184, 0.14);
     --text: #e2e8f0;
     --muted: #94a3b8;
-    --comment: #7dd3fc;
     --accent: #38bdf8;
     --primary: #0284c7;
     --primary-hover: #0ea5e9;
@@ -165,63 +164,55 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --purple-hover: #8b5cf6;
   }
   * { box-sizing: border-box; font-family: 'Inter', system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-  body { margin: 0; background: radial-gradient(circle at top, #132038 0%, var(--bg) 55%); color: var(--text); padding: 16px 20px 24px; min-height: 100vh; }
-  .app { max-width: 1440px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  body { margin: 0; background: var(--bg); color: var(--text); padding: 16px 20px 24px; min-height: 100vh; }
+  .app { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 
-  /* Header */
-  .topbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 14px; flex-wrap: wrap; padding: 2px 2px 4px; }
-  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; color: #f8fafc; display: flex; align-items: center; gap: 10px; }
-  .comment { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: #7c93b0; line-height: 1.45; margin-top: 5px; }
-  .comment strong, .comment code { color: #a5b4fc; font-weight: 500; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .topbar h1 { margin: 0; font-size: 19px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 10px; }
 
-  /* Progress */
-  .progress-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 11px 16px; box-shadow: 0 6px 20px rgba(2, 6, 23, 0.35); }
+  .progress-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
   .progress-card.running { border-color: rgba(56, 189, 248, 0.55); }
   .progress-card.done { border-color: rgba(34, 197, 94, 0.55); }
   .progress-card.error { border-color: rgba(239, 68, 68, 0.7); background: rgba(127, 29, 29, 0.22); }
-  .progress-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 13px; font-weight: 600; flex-wrap: wrap; }
-  .progress-left { display: flex; align-items: center; gap: 9px; }
+  .progress-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 12.5px; font-weight: 600; flex-wrap: wrap; }
+  .progress-left { display: flex; align-items: center; gap: 8px; }
   .status-dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; display: inline-block; flex-shrink: 0; }
   .progress-card.running .status-dot { background: #38bdf8; box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.25); animation: pulse 1.2s infinite; }
   .progress-card.done .status-dot { background: #22c55e; }
   .progress-card.error .status-dot { background: #ef4444; }
   @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
-  .progress-track { width: 100%; height: 8px; background: #020617; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+  .progress-track { width: 100%; height: 7px; background: #020617; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
   .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.3s ease; border-radius: 999px; }
   .progress-card.done .progress-fill { background: linear-gradient(90deg, #16a34a, #4ade80); }
   .progress-card.error .progress-fill { background: #ef4444; }
 
-  /* Symmetric 2-column workspace */
-  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
-  .col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 15px 16px; box-shadow: 0 8px 24px rgba(2, 6, 23, 0.32); display: flex; flex-direction: column; gap: 11px; }
-  .card.grow { flex: 1; }
+  /* Balanced 2-column grid where each left/right pair shares exact row height */
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; height: 100%; }
+  .card.full { grid-column: 1 / -1; height: auto; }
   .card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border-soft); }
-  .card-title { margin: 0; font-size: 14.5px; font-weight: 700; color: #f1f5f9; display: flex; align-items: center; gap: 8px; }
-  .step-tag { font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.28); }
-  .subbox { background: var(--subpanel); border: 1px solid var(--border-soft); border-radius: 9px; padding: 11px 12px; display: flex; flex-direction: column; gap: 9px; }
-  .subbox-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); }
+  .card-title { margin: 0; font-size: 14px; font-weight: 700; color: #f1f5f9; display: flex; align-items: center; gap: 8px; }
+  .step-tag { font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.28); }
+  .subbox { background: var(--subpanel); border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .subbox-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); }
 
-  /* Form controls */
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
-  .form-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; align-items: end; }
-  .form-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; align-items: end; }
-  .form-4 { display: grid; grid-template-columns: 95px 1fr 1.15fr auto; gap: 8px; align-items: end; }
+  .form-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+  .form-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; }
+  .form-4 { display: grid; grid-template-columns: 82px 1fr 1.1fr auto; gap: 8px; align-items: end; }
   label { font-size: 11.5px; font-weight: 500; color: var(--muted); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  label.inline-check { flex-direction: row; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text); background: var(--subpanel); border: 1px solid var(--border); border-radius: 7px; padding: 0 11px; height: 35px; cursor: pointer; }
+  label.inline-check { flex-direction: row; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text); background: var(--subpanel); border: 1px solid var(--border); border-radius: 7px; padding: 0 10px; height: 34px; cursor: pointer; }
   label.inline-check input { width: auto; height: auto; margin: 0; accent-color: var(--accent); }
-  input, select, textarea { width: 100%; background: #09101f; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 0 10px; font-size: 12.5px; outline: none; transition: border-color 0.15s ease; }
-  input:not([type="checkbox"]):not([type="file"]), select { height: 35px; }
+  input, select, textarea { width: 100%; background: #09101f; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 0 9px; font-size: 12.5px; outline: none; }
+  input:not([type="checkbox"]):not([type="file"]), select { height: 34px; }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-  textarea { padding: 8px 10px; resize: vertical; line-height: 1.45; min-height: 58px; }
-  input[type="file"] { padding: 4px 8px; height: 35px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  textarea { padding: 7px 9px; resize: vertical; line-height: 1.4; min-height: 54px; }
+  input[type="file"] { padding: 4px 8px; height: 34px; font-size: 12px; color: var(--muted); cursor: pointer; }
   input[type="file"]::file-selector-button { background: #263449; color: #e2e8f0; border: none; border-radius: 5px; padding: 4px 10px; margin-right: 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
   input[type="file"]::file-selector-button:hover { background: #334155; }
 
-  /* Buttons & Pills */
-  button { height: 35px; background: var(--primary); color: #fff; border: none; border-radius: 7px; padding: 0 13px; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background 0.15s ease, transform 0.05s ease; }
+  button { height: 34px; background: var(--primary); color: #fff; border: none; border-radius: 7px; padding: 0 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
   button:hover { background: var(--primary-hover); }
-  button:active { transform: translateY(1px); }
   button.secondary { background: #263449; color: #e2e8f0; }
   button.secondary:hover { background: #334155; }
   button.danger { background: #991b1b; }
@@ -233,24 +224,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .pill { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: #09101f; color: var(--muted); border: 1px solid var(--border); white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 
-  /* Canvas & Preview */
-  .canvas-stage { background: #020617; border: 1px solid var(--border); border-radius: 9px; padding: 6px; display: flex; justify-content: center; align-items: center; min-height: 210px; }
+  .canvas-stage { flex: 1; background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 6px; display: flex; justify-content: center; align-items: center; min-height: 220px; }
   .canvas-wrap { position: relative; display: inline-block; max-width: 100%; border-radius: 6px; overflow: hidden; }
-  #frameCanvas { display: block; max-width: 100%; max-height: 245px; cursor: crosshair; }
-  video { width: 100%; max-height: 215px; border-radius: 8px; background: #020617; border: 1px solid var(--border); }
+  #frameCanvas { display: block; max-width: 100%; max-height: 250px; cursor: crosshair; }
+  video { width: 100%; flex: 1; min-height: 190px; max-height: 260px; border-radius: 8px; background: #020617; border: 1px solid var(--border); }
 
-  /* Subtitle table */
-  .srt-scroll { flex: 1; min-height: 255px; max-height: 365px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #09101f; }
+  .srt-scroll { flex: 1; min-height: 300px; max-height: 410px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #09101f; }
   .srt-table { width: 100%; border-collapse: collapse; font-size: 12px; }
   .srt-table thead th { position: sticky; top: 0; background: #131c2e; z-index: 1; color: var(--muted); font-weight: 600; }
   .srt-table th, .srt-table td { border-bottom: 1px solid var(--border-soft); padding: 6px 8px; text-align: left; vertical-align: middle; }
   .srt-table td:first-child { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); white-space: nowrap; }
   .srt-table input { width: 100%; height: 30px; font-size: 12px; padding: 0 8px; background: #0f172a; }
 
-  /* Logs */
-  pre#logs { background: #020617; color: #cbd5e1; border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; height: 145px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
+  pre#logs { background: #020617; color: #cbd5e1; border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; height: 130px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
 
-  /* Custom scrollbars */
   .srt-scroll::-webkit-scrollbar, pre#logs::-webkit-scrollbar { width: 7px; height: 7px; }
   .srt-scroll::-webkit-scrollbar-thumb, pre#logs::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
 
@@ -263,18 +250,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">
-      <h1>Video Translate Studio <span class="pill" id="statusPill">Sẵn sàng</span></h1>
-      <div class="comment">// Mỗi video được lưu trong một thư mục riêng — chuyển đổi qua lại thoải mái, không lo mất hay đè dữ liệu cũ.</div>
-    </div>
-    <div class="pill">01 Nguồn &amp; Che chữ → 02 Tách &amp; Dịch → 03 Sửa Sub → 04 Xuất Video/Audio</div>
+    <h1>Video Translate Studio <span class="pill" id="statusPill">Sẵn sàng</span></h1>
   </div>
 
   <div id="progressCard" class="progress-card">
     <div class="progress-head">
       <div class="progress-left">
         <span class="status-dot"></span>
-        <span id="progressTitle">Chưa có tác vụ nào đang chạy</span>
+        <span id="progressTitle">Sẵn sàng</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span id="progressTimer" class="pill">00:00</span>
@@ -287,216 +270,208 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="grid">
-    <!-- CỘT TRÁI: ĐẦU VÀO & DỊCH AI -->
-    <div class="col">
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><span class="step-tag">01</span> Video nguồn &amp; Khoanh vùng che chữ gốc</h2>
-          <span class="pill" id="videoPathPill">Chưa có video</span>
-        </div>
-
-        <div class="row">
-          <label style="flex:1;min-width:190px;">Video đang chọn trong workspace
-            <select id="projectSelect" onchange="switchProject()"></select>
-          </label>
-          <button class="danger" type="button" onclick="deleteCurrentProject()">Xóa thư mục</button>
-        </div>
-
-        <div class="row">
-          <label style="flex:1;min-width:210px;">Tải lên video mới (.mp4, .mkv, .mov...)
-            <input type="file" id="fileInput" accept="video/*" />
-          </label>
-          <button data-job-btn="1" onclick="uploadVideo()">Tải video lên</button>
-        </div>
-
-        <div class="canvas-stage">
-          <div class="canvas-wrap">
-            <canvas id="frameCanvas" width="640" height="360"></canvas>
-          </div>
-        </div>
-
-        <div class="form-4">
-          <label>Giây mẫu
-            <input type="number" id="frameTime" value="2.0" step="0.5" min="0" />
-          </label>
-          <label>Kiểu che chữ gốc
-            <select id="maskMode">
-              <option value="none">Không che</option>
-              <option value="blur" selected>Làm mờ nền (Blur)</option>
-              <option value="box">Phủ hộp tối (Box)</option>
-            </select>
-          </label>
-          <label>Vùng che (x, y, w, h)
-            <input type="text" id="maskBox" value="0.05,0.75,0.90,0.14" />
-          </label>
-          <button class="secondary" onclick="loadFrame()">Lấy ảnh</button>
-        </div>
-        <div class="comment">// Mẹo: Kéo chuột trực tiếp lên khung hình ở trên để chọn đúng vị trí chữ gốc cần che trước khi xuất video.</div>
+    <!-- HÀNG 1 TRÁI: VIDEO & VÙNG CHE -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">01</span> Video nguồn &amp; Vùng che chữ</h2>
+        <span class="pill" id="videoPathPill">Chưa có video</span>
       </div>
 
-      <div class="card grow">
-        <div class="card-head">
-          <h2 class="card-title"><span class="step-tag">02</span> Tách thoại &amp; Dịch sang tiếng Việt</h2>
+      <div class="row">
+        <label style="flex:1;min-width:180px;">Video
+          <select id="projectSelect" onchange="switchProject()"></select>
+        </label>
+        <button class="danger" type="button" onclick="deleteCurrentProject()">Xóa</button>
+      </div>
+
+      <div class="row">
+        <label style="flex:1;min-width:200px;">Tải video mới
+          <input type="file" id="fileInput" accept="video/*" />
+        </label>
+        <button data-job-btn="1" onclick="uploadVideo()">Tải lên</button>
+      </div>
+
+      <div class="canvas-stage">
+        <div class="canvas-wrap">
+          <canvas id="frameCanvas" width="640" height="360"></canvas>
+        </div>
+      </div>
+
+      <div class="form-4">
+        <label>Giây mẫu
+          <input type="number" id="frameTime" value="2.0" step="0.5" min="0" />
+        </label>
+        <label>Kiểu che
+          <select id="maskMode">
+            <option value="none">Không che</option>
+            <option value="blur" selected>Làm mờ</option>
+            <option value="box">Hộp tối</option>
+          </select>
+        </label>
+        <label>Tọa độ (x, y, w, h)
+          <input type="text" id="maskBox" value="0.05,0.75,0.90,0.14" />
+        </label>
+        <button class="secondary" onclick="loadFrame()">Lấy ảnh</button>
+      </div>
+    </div>
+
+    <!-- HÀNG 1 PHẢI: TÁCH THOẠI & DỊCH -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">02</span> Tách thoại &amp; Dịch phụ đề</h2>
+      </div>
+
+      <div class="subbox">
+        <div class="subbox-title">Whisper</div>
+        <div class="form-3">
+          <label>Ngôn ngữ
+            <select id="srcLang">
+              <option value="zh" selected>Trung (zh)</option>
+              <option value="en">Anh (en)</option>
+              <option value="ja">Nhật (ja)</option>
+              <option value="ko">Hàn (ko)</option>
+              <option value="">Tự động</option>
+            </select>
+          </label>
+          <label>Model
+            <select id="whisperModel">
+              <option value="tiny">tiny</option>
+              <option value="small" selected>small</option>
+              <option value="medium">medium</option>
+              <option value="large-v3">large-v3</option>
+            </select>
+          </label>
+          <label>Thiết bị
+            <select id="device">
+              <option value="auto" selected>auto</option>
+              <option value="cpu">cpu</option>
+              <option value="cuda">cuda</option>
+            </select>
+          </label>
+        </div>
+        <div class="row" style="justify-content:flex-end;">
+          <button data-job-btn="1" onclick="runTranscribe()">Tách thoại</button>
+        </div>
+      </div>
+
+      <div class="subbox" style="flex:1;">
+        <div class="subbox-title">Dịch thuật</div>
+        <div class="form-2">
+          <label>Công cụ
+            <select id="trBackend" onchange="toggleTranslateFields()">
+              <option value="gemini" selected>Gemini API</option>
+              <option value="google">Google Dịch</option>
+              <option value="ollama">Ollama</option>
+            </select>
+          </label>
+          <label id="geminiModelWrap">Model
+            <select id="geminiModel">
+              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite</option>
+              <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+              <option value="gemini-pro-latest">gemini-pro-latest</option>
+            </select>
+          </label>
+          <label id="ollamaModelWrap" style="display:none;">Model
+            <input type="text" id="ollamaModel" value="qwen2.5:7b" />
+          </label>
         </div>
 
-        <div class="subbox">
-          <div class="subbox-title">A. Tách thoại từ âm thanh video (Whisper)</div>
-          <div class="form-3">
-            <label>Ngôn ngữ nói gốc
-              <select id="srcLang">
-                <option value="zh" selected>Tiếng Trung (zh)</option>
-                <option value="en">Tiếng Anh (en)</option>
-                <option value="ja">Tiếng Nhật (ja)</option>
-                <option value="ko">Tiếng Hàn (ko)</option>
-                <option value="">Tự nhận diện</option>
-              </select>
-            </label>
-            <label>Độ chính xác model
-              <select id="whisperModel">
-                <option value="tiny">tiny · Rất nhanh</option>
-                <option value="small" selected>small · Cân bằng</option>
-                <option value="medium">medium · Chuẩn cao</option>
-                <option value="large-v3">large-v3 · Cần GPU</option>
-              </select>
-            </label>
-            <label>Phần cứng chạy
-              <select id="device">
-                <option value="auto" selected>Tự chọn (auto)</option>
-                <option value="cpu">CPU</option>
-                <option value="cuda">GPU NVIDIA (cuda)</option>
-              </select>
-            </label>
-          </div>
-          <div class="row" style="justify-content:space-between;align-items:center;">
-            <div class="comment" style="margin-top:0;flex:1;">// Tách thoại chạy offline trên máy để tạo file gốc <code>source.srt</code>, hoàn toàn không tốn quota API.</div>
-            <button data-job-btn="1" onclick="runTranscribe()">Tách thoại ngay</button>
-          </div>
+        <div class="row">
+          <label id="geminiKeyWrap" style="flex:1;min-width:180px;">API Key
+            <input type="password" id="geminiKey" placeholder="AIza..." />
+          </label>
+          <input type="file" id="envFileInput" accept=".env,.txt,.json" style="display:none;" onchange="uploadEnvFile()" />
+          <button id="uploadEnvBtn" class="secondary" type="button" onclick="document.getElementById('envFileInput').click()">Nạp .env</button>
+          <button id="checkGeminiBtn" class="secondary" type="button" onclick="checkGeminiApi()">Kiểm tra</button>
+          <span id="apiCheckStatus" class="pill" style="display:none;margin-bottom:6px;"></span>
         </div>
 
-        <div class="subbox" style="flex:1;">
-          <div class="subbox-title">B. Dịch phụ đề sang tiếng Việt (AI theo ngữ cảnh)</div>
-          <div class="form-2">
-            <label>Công cụ dịch
-              <select id="trBackend" onchange="toggleTranslateFields()">
-                <option value="gemini" selected>Gemini AI · Hiểu ngữ cảnh tốt nhất</option>
-                <option value="google">Google Dịch · Nhanh, miễn phí</option>
-                <option value="ollama">Ollama Local · AI chạy offline</option>
-              </select>
-            </label>
-            <label id="geminiModelWrap">Model Gemini
-              <select id="geminiModel">
-                <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite · Nhanh, ổn định (Khuyên dùng)</option>
-                <option value="gemini-3.5-flash">gemini-3.5-flash · Cân bằng</option>
-                <option value="gemini-3.8-flash">gemini-3.8-flash · Thế hệ mới</option>
-                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite · Dự phòng nhẹ</option>
-                <option value="gemini-pro-latest">gemini-pro-latest · Cần Key trả phí (tự hạ nếu Free lỗi)</option>
-              </select>
-            </label>
-            <label id="ollamaModelWrap" style="display:none;">Tên model Ollama
-              <input type="text" id="ollamaModel" value="qwen2.5:7b" />
-            </label>
-          </div>
+        <div class="row">
+          <label id="genreWrap" style="flex:1;min-width:200px;">Văn phong
+            <select id="trGenre">
+              <option value="auto" selected>Tự động theo ngữ cảnh</option>
+              <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)">Drama / Ngôn tình</option>
+              <option value="tu tiên / cổ trang (huynh - muội, tại hạ - các hạ, sư phụ - đồ nhi)">Tu tiên / Cổ trang</option>
+              <option value="công sở / đời thường hài hước, bắt trend TikTok tự nhiên">Hài hước / Đời thường</option>
+              <option value="thú cưng nhân hóa hài hước (con sen - trẫm - tui)">Thú cưng nhân hóa</option>
+              <option value="kinh dị / tâm linh, câu ngắn dứt khoát lạnh gáy">Kinh dị / Tâm linh</option>
+              <option value="review / thuyết minh kiến thức mạch lạc, nhấn hook">Review / Thuyết minh</option>
+            </select>
+          </label>
+          <button class="secondary" type="button" onclick="loadSrts()">Tải lại SRT</button>
+          <button data-job-btn="1" type="button" onclick="runTranslate()">Dịch phụ đề</button>
+        </div>
 
-          <div class="row">
-            <label id="geminiKeyWrap" style="flex:1;min-width:190px;">Gemini API Key (hoặc nhiều key cách nhau dấu phẩy)
-              <input type="password" id="geminiKey" placeholder="Dán AIza... hoặc bấm Nạp file .env" />
-            </label>
-            <input type="file" id="envFileInput" accept=".env,.txt,.json" style="display:none;" onchange="uploadEnvFile()" />
-            <button id="uploadEnvBtn" class="secondary" type="button" onclick="document.getElementById('envFileInput').click()">Nạp file .env</button>
-            <button id="checkGeminiBtn" class="secondary" type="button" onclick="checkGeminiApi()">Kiểm tra Key</button>
-            <span id="apiCheckStatus" class="pill" style="display:none;margin-bottom:6px;"></span>
-          </div>
-          <div id="geminiHint" class="comment" style="margin-top:-2px;">// Hỗ trợ nạp file <code>.env</code> chứa nhiều key cùng lúc — key nào chạm giới hạn hệ thống sẽ tự xoay sang key tiếp theo.</div>
-
-          <div class="row">
-            <label id="genreWrap" style="flex:1;min-width:220px;">Văn phong gợi ý (tùy chọn thêm)
-              <select id="trGenre">
-                <option value="auto" selected>Tự động phân tích theo ngữ cảnh SRT gốc (Khuyên dùng)</option>
-                <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)">Drama / Ngôn tình (anh - em)</option>
-                <option value="tu tiên / cổ trang (huynh - muội, tại hạ - các hạ, sư phụ - đồ nhi)">Tu tiên / Cổ trang (huynh - muội)</option>
-                <option value="công sở / đời thường hài hước, bắt trend TikTok tự nhiên">Hài hước / Đời thường</option>
-                <option value="thú cưng nhân hóa hài hước (con sen - trẫm - tui)">Thú cưng nhân hóa</option>
-                <option value="kinh dị / tâm linh, câu ngắn dứt khoát lạnh gáy">Kinh dị / Tâm linh</option>
-                <option value="review / thuyết minh kiến thức mạch lạc, nhấn hook">Review / Thuyết minh kiến thức</option>
-              </select>
-            </label>
-            <button class="secondary" type="button" onclick="loadSrts()">Tải lại SRT</button>
-            <button data-job-btn="1" type="button" onclick="runTranslate()">Dịch phụ đề</button>
-          </div>
-
-          <div id="customPromptWrap">
-            <label>Prompt ngữ cảnh / yêu cầu dịch riêng (ưu tiên cao nhất)
-              <textarea id="customPrompt" rows="2" placeholder="VD: Video hướng dẫn luật cờ vây, xưng hô tôi/bạn, giữ thuật ngữ chuẩn (khí, mắt, cướp); hoặc nhân vật A gọi B là sư tỷ, văn phong tự nhiên..."></textarea>
-            </label>
-            <div class="comment">// AI luôn đọc toàn bộ <code>source.srt</code> trước để giữ đúng mạch truyện &amp; xưng hô. Để trống ô này nếu muốn AI tự chọn văn phong hoàn toàn.</div>
-          </div>
+        <div id="customPromptWrap">
+          <label>Prompt riêng
+            <textarea id="customPrompt" rows="2" placeholder="Nhập yêu cầu ngữ cảnh hoặc xưng hô riêng..."></textarea>
+          </label>
         </div>
       </div>
     </div>
 
-    <!-- CỘT PHẢI: SỬA PHỤ ĐỀ, XUẤT FILE & KẾT QUẢ -->
-    <div class="col">
-      <div class="card grow">
-        <div class="card-head">
-          <h2 class="card-title"><span class="step-tag">03</span> Biên tập phụ đề trực tiếp (vi.srt)</h2>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <a id="srtDownload" href="#" style="display:none;font-size:12px;color:#38bdf8;font-weight:600;text-decoration:none;">⬇ Tải vi.srt</a>
-            <button class="secondary" onclick="saveViSrt()">Lưu chỉnh sửa</button>
-          </div>
+    <!-- HÀNG 2 TRÁI: BẢNG PHỤ ĐỀ -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">03</span> Phụ đề (vi.srt)</h2>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a id="srtDownload" href="#" style="display:none;font-size:12px;color:#38bdf8;font-weight:600;text-decoration:none;">⬇ Tải vi.srt</a>
+          <button class="secondary" onclick="saveViSrt()">Lưu</button>
         </div>
-        <div class="comment" style="margin-top:-2px;">// Sửa trực tiếp câu tiếng Việt ở cột bên phải rồi bấm <strong>Lưu chỉnh sửa</strong> trước khi xuất Video hoặc Audio lồng tiếng.</div>
-        <div class="srt-scroll">
-          <table class="srt-table">
-            <thead><tr><th style="width:128px">Mốc thời gian</th><th style="width:42%">Thoại gốc (source.srt)</th><th>Bản dịch tiếng Việt (vi.srt)</th></tr></thead>
-            <tbody id="srtBody"></tbody>
-          </table>
+      </div>
+      <div class="srt-scroll">
+        <table class="srt-table">
+          <thead><tr><th style="width:124px">Thời gian</th><th style="width:42%">Gốc</th><th>Tiếng Việt</th></tr></thead>
+          <tbody id="srtBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- HÀNG 2 PHẢI: XUẤT & KẾT QUẢ -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">04</span> Xuất thành phẩm &amp; Kết quả</h2>
+      </div>
+
+      <div class="subbox">
+        <div class="form-2">
+          <label>Giọng đọc
+            <select id="voice">
+              <option value="vi-VN-NamMinhNeural" selected>Nam Minh (Nam)</option>
+              <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
+            </select>
+          </label>
+          <label>Tốc độ
+            <input type="text" id="voiceRate" value="+5%" />
+          </label>
+        </div>
+        <div class="row">
+          <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" /> Tách nhạc nền</label>
+          <label class="inline-check" style="flex:1;"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
+        </div>
+        <div class="form-3">
+          <button class="success" data-job-btn="1" onclick="runRenderSub()">VietSub MP4</button>
+          <button class="success" data-job-btn="1" onclick="runDub()">Lồng tiếng MP4</button>
+          <button class="accent-purple" data-job-btn="1" onclick="runDubAudio()">Audio MP3</button>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><span class="step-tag">04</span> Xuất thành phẩm &amp; Xem trước kết quả</h2>
-        </div>
-
-        <div class="subbox">
-          <div class="form-2">
-            <label>Giọng đọc AI (Edge-TTS)
-              <select id="voice">
-                <option value="vi-VN-NamMinhNeural" selected>Nam Minh · Giọng Nam rõ ràng</option>
-                <option value="vi-VN-HoaiMyNeural">Hoài My · Giọng Nữ truyền cảm</option>
-              </select>
-            </label>
-            <label>Tốc độ đọc cơ bản
-              <input type="text" id="voiceRate" value="+5%" />
-            </label>
-          </div>
-          <div class="row">
-            <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" /> Giữ nhạc nền gốc (tách lời bằng Demucs)</label>
-            <label class="inline-check" style="flex:1;"><input type="checkbox" id="withSub" checked /> Gắn kèm phụ đề VietSub vào video</label>
-          </div>
-          <div class="form-3">
-            <button class="success" data-job-btn="1" onclick="runRenderSub()">Xuất Video VietSub</button>
-            <button class="success" data-job-btn="1" onclick="runDub()">Xuất Video Lồng Tiếng</button>
-            <button class="accent-purple" data-job-btn="1" onclick="runDubAudio()">Chỉ Xuất Audio (.mp3)</button>
-          </div>
-          <div class="comment">// Mẹo hậu kỳ: Chọn <strong>Chỉ Xuất Audio (.mp3)</strong> nếu bạn muốn lấy file giọng đọc sạch về tự ghép nhạc &amp; chỉnh sửa trong CapCut.</div>
-        </div>
-
-        <video id="outVideo" controls></video>
-        <audio id="outAudio" controls style="width:100%;display:none;"></audio>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span id="outLink" style="font-size:12px;color:var(--muted);"></span>
-          <a id="outDownload" href="#" style="display:none;font-size:12.5px;color:#38bdf8;font-weight:700;text-decoration:none;">⬇ Tải file thành phẩm về máy</a>
-        </div>
+      <video id="outVideo" controls></video>
+      <audio id="outAudio" controls style="width:100%;display:none;"></audio>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span id="outLink" style="font-size:12px;color:var(--muted);"></span>
+        <a id="outDownload" href="#" style="display:none;font-size:12.5px;color:#38bdf8;font-weight:700;text-decoration:none;">⬇ Tải kết quả</a>
       </div>
+    </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><span class="step-tag">LOG</span> Nhật ký xử lý trực tiếp</h2>
-          <span class="comment" style="margin-top:0;">// Theo dõi tiến trình Whisper, xoay API key &amp; FFmpeg tại đây</span>
-        </div>
-        <pre id="logs">Chưa có tác vụ nào.</pre>
+    <!-- HÀNG 3: LOG FULL WIDTH -->
+    <div class="card full">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">LOG</span> Nhật ký</h2>
       </div>
+      <pre id="logs">Chưa có tác vụ nào.</pre>
     </div>
   </div>
 </div>
@@ -662,7 +637,6 @@ function toggleTranslateFields() {
   document.getElementById('geminiKeyWrap').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('uploadEnvBtn').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('checkGeminiBtn').style.display = b === 'gemini' ? '' : 'none';
-  document.getElementById('geminiHint').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('ollamaModelWrap').style.display = b === 'ollama' ? '' : 'none';
   const showCtx = (b === 'gemini' || b === 'ollama');
   document.getElementById('genreWrap').style.display = showCtx ? '' : 'none';
@@ -843,7 +817,7 @@ setInterval(async () => {
     } else if (state === 'done' || state === 'error') {
       titleEl.textContent = st.stage_text || (state === 'done' ? 'Hoàn thành ✓' : 'Lỗi ✗');
     } else {
-      titleEl.textContent = 'Sẵn sàng — chọn bước muốn chạy bên dưới';
+      titleEl.textContent = 'Sẵn sàng';
     }
 
     const pct = Math.max(0, Math.min(100, Number(st.progress || 0)));
