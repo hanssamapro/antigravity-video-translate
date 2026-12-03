@@ -6,10 +6,13 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import webbrowser
 from pathlib import Path
@@ -34,6 +37,16 @@ JOB_STATE = {
 }
 PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
 GEMINI_CHECK_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, bool, str]] = {}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+OUT_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a"}
+
+
+def slugify_name(name: str) -> str:
+    stem = Path(name).stem
+    norm = unicodedata.normalize("NFKD", stem).replace("đ", "d").replace("Đ", "D")
+    ascii_str = norm.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_str).strip("-")
+    return slug or f"video-{int(time.time())}"
 
 
 def check_gemini_cached(keys: list[str], model: str) -> tuple[bool, str]:
@@ -152,6 +165,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button:hover { background: #0369a1; }
   button.secondary { background: #334155; }
   button.secondary:hover { background: #475569; }
+  button.danger { background: #991b1b; }
+  button.danger:hover { background: #7f1d1d; }
   button.success { background: #16a34a; }
   button.success:hover { background: #15803d; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -185,7 +200,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <div style="max-width:1400px;margin:0 auto;">
   <h1>Video Translate UI <span class="pill" id="statusPill">Sẵn sàng</span></h1>
-  <div class="sub">Upload video → Kéo chuột khoanh vùng che chữ Trung gốc → Tách thoại / Dịch SRT → Xuất VietSub hoặc Lồng tiếng Việt</div>
+  <div class="sub">Mỗi video được lưu riêng 1 thư mục trong workspace → Không bị ghi đè khi làm nhiều video</div>
 
   <div id="progressCard" class="progress-card">
     <div class="progress-head">
@@ -208,9 +223,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="card">
         <h2>1. Video nguồn &amp; Khoanh vùng che Hardsub</h2>
         <div class="row">
+          <label>Thư mục video đang làm
+            <select id="projectSelect" onchange="switchProject()" style="min-width:190px;"></select>
+          </label>
+          <button class="danger" type="button" onclick="deleteCurrentProject()" style="margin-top:16px;">Xóa</button>
+          <span class="pill" id="videoPathPill" style="margin-top:16px;">Chưa có video</span>
+        </div>
+        <div class="row">
           <input type="file" id="fileInput" accept="video/*" />
-          <button onclick="uploadVideo()">Tải lên</button>
-          <span class="pill" id="videoPathPill">Chưa có video</span>
+          <button data-job-btn="1" onclick="uploadVideo()">Tải video mới</button>
         </div>
         <div class="row">
           <label>Giây lấy ảnh mẫu
@@ -308,7 +329,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>3. Xuất Video Thành Phẩm</h2>
+        <h2>3. Xuất Thành Phẩm</h2>
         <div class="row">
           <label>Giọng đọc (Edge-TTS)
             <select id="voice">
@@ -357,7 +378,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;">
           <span id="outLink" style="font-size:12px;color:var(--muted);"></span>
           <a id="outDownload" href="#" style="display:none;font-size:12px;color:#38bdf8;font-weight:600;text-decoration:none;">⬇ Tải file kết quả</a>
-          <a id="srtDownload" href="/media/work/vi.srt?download=1" style="font-size:12px;color:#94a3b8;text-decoration:none;">⬇ Tải vi.srt</a>
+          <a id="srtDownload" href="#" style="display:none;font-size:12px;color:#94a3b8;text-decoration:none;">⬇ Tải vi.srt</a>
         </div>
       </div>
     </div>
@@ -367,6 +388,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let frameImg = new Image();
 let dragging = false, startPt = null, curRect = null;
+let activeProject = '';
 const canvas = document.getElementById('frameCanvas');
 const ctx = canvas.getContext('2d');
 
@@ -416,11 +438,81 @@ async function uploadVideo() {
   if (!f) return alert('Hãy chọn file video trước.');
   const res = await fetch('/api/upload', { method: 'POST', headers: { 'X-Filename': encodeURIComponent(f.name) }, body: f });
   const data = await res.json();
-  document.getElementById('videoPathPill').textContent = data.video;
+  activeProject = data.project || '';
+  document.getElementById('fileInput').value = '';
+  syncProjectsDropdown(data.projects || [], activeProject);
+  document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
   loadFrame();
+  loadSrts();
+  clearOutputPlayer();
+}
+
+function syncProjectsDropdown(projects, cur) {
+  const sel = document.getElementById('projectSelect');
+  const prevSig = [...sel.options].map(o => o.value + ':' + o.textContent).join('|');
+  const nextSig = projects.map(p => p.slug + ':' + p.label).join('|');
+  if (prevSig !== nextSig) {
+    sel.innerHTML = '';
+    if (!projects.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(Chưa có video)';
+      sel.appendChild(opt);
+    } else {
+      for (const p of projects) {
+        const opt = document.createElement('option');
+        opt.value = p.slug;
+        opt.textContent = p.label;
+        sel.appendChild(opt);
+      }
+    }
+  }
+  if (cur && [...sel.options].some(o => o.value === cur)) {
+    sel.value = cur;
+  }
+}
+
+async function switchProject() {
+  const slug = document.getElementById('projectSelect').value;
+  if (!slug) return;
+  const data = await postJson('/api/select_project', { project: slug });
+  if (data.ok) {
+    activeProject = data.project;
+    document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
+    lastOut = '';
+    clearOutputPlayer();
+    loadFrame();
+    loadSrts();
+  }
+}
+
+async function deleteCurrentProject() {
+  const slug = document.getElementById('projectSelect').value;
+  if (!slug) return;
+  if (!confirm('Xóa toàn bộ thư mục video "' + slug + '" và file đã xuất bên trong?')) return;
+  const data = await postJson('/api/delete_project', { project: slug });
+  if (data.ok) {
+    activeProject = data.project || '';
+    syncProjectsDropdown(data.projects || [], activeProject);
+    document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
+    lastOut = '';
+    clearOutputPlayer();
+    if (activeProject) loadFrame(); else ctx.clearRect(0, 0, canvas.width, canvas.height);
+    loadSrts();
+  }
+}
+
+function clearOutputPlayer() {
+  const vidEl = document.getElementById('outVideo');
+  const audEl = document.getElementById('outAudio');
+  vidEl.pause(); vidEl.removeAttribute('src'); vidEl.style.display = 'block';
+  audEl.pause(); audEl.removeAttribute('src'); audEl.style.display = 'none';
+  document.getElementById('outDownload').style.display = 'none';
+  document.getElementById('outLink').textContent = '';
 }
 
 async function loadFrame() {
+  if (!activeProject) return;
   const t = document.getElementById('frameTime').value || '2.0';
   frameImg.onload = () => {
     const scale = Math.min(1, 640 / frameImg.naturalWidth, 360 / frameImg.naturalHeight);
@@ -428,7 +520,7 @@ async function loadFrame() {
     canvas.height = Math.round(frameImg.naturalHeight * scale);
     redrawFrame();
   };
-  frameImg.src = '/api/frame?t=' + encodeURIComponent(t) + '&_=' + Date.now();
+  frameImg.src = '/api/frame?t=' + encodeURIComponent(t) + '&p=' + encodeURIComponent(activeProject) + '&_=' + Date.now();
 }
 
 async function postJson(url, body) {
@@ -572,6 +664,13 @@ async function loadSrts() {
     tr.innerHTML = `<td>${v.time_label}</td><td>${(s.text||'').replace(/</g,'&lt;')}</td><td><input type="text" value="${(v.text||'').replace(/"/g,'&quot;')}" /></td>`;
     tbody.appendChild(tr);
   }
+  const srtDl = document.getElementById('srtDownload');
+  if (data.vi.length && activeProject) {
+    srtDl.href = '/media/' + encodeURIComponent(activeProject + '/vi.srt') + '?download=1';
+    srtDl.style.display = 'inline-block';
+  } else {
+    srtDl.style.display = 'none';
+  }
 }
 
 async function saveViSrt() {
@@ -582,7 +681,7 @@ async function saveViSrt() {
     text: tr.querySelector('input').value
   }));
   await postJson('/api/save_srt', { entries: rows });
-  alert('Đã lưu work/vi.srt');
+  alert('Đã lưu vi.srt');
 }
 
 function fmtDuration(sec) {
@@ -648,17 +747,24 @@ setInterval(async () => {
       keyInitialized = true;
       if (st.gemini_key_count > 0) {
         document.getElementById('geminiKey').placeholder = 'Đã nạp ' + st.gemini_key_count + ' key (để trống = dùng lại)';
-        const pill = document.getElementById('apiCheckStatus');
-        pill.style.display = 'inline-block';
-        pill.style.color = '#38bdf8';
-        pill.textContent = st.gemini_key_count + ' key sẵn sàng';
+        const pillApi = document.getElementById('apiCheckStatus');
+        pillApi.style.display = 'inline-block';
+        pillApi.style.color = '#38bdf8';
+        pillApi.textContent = st.gemini_key_count + ' key sẵn sàng';
       }
     }
-    if (st.video && document.getElementById('videoPathPill').textContent === 'Chưa có video') {
-      document.getElementById('videoPathPill').textContent = st.video;
+
+    syncProjectsDropdown(st.projects || [], st.project || '');
+    if (st.project && st.project !== activeProject) {
+      activeProject = st.project;
+      document.getElementById('videoPathPill').textContent = st.video || st.project;
       loadFrame();
       loadSrts();
+    } else if (!st.project && activeProject) {
+      activeProject = '';
+      document.getElementById('videoPathPill').textContent = 'Chưa có video';
     }
+
     if (wasRunning && !st.running && st.exit_code === 0) {
       loadSrts();
     }
@@ -698,29 +804,65 @@ toggleTranslateFields();
 
 
 def make_handler(workdir: Path):
-    work = workdir / "work"
-    out_dir = workdir / "output"
-    work.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    def find_existing_video() -> Path | None:
-        if (work / "input.mp4").exists():
-            return work / "input.mp4"
-        vids = [p for p in work.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi"}]
+    workdir.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.gettempdir()) / "video-translate-ui"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    def find_project_video(pdir: Path) -> Path | None:
+        vids = [p for p in pdir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stem == "source"]
+        if vids:
+            return vids[0]
+        vids = [
+            p for p in pdir.iterdir()
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stem not in ("vietsub", "dubbed")
+        ]
         return max(vids, key=lambda p: p.stat().st_mtime) if vids else None
 
-    def find_existing_output() -> tuple[str, float]:
-        outs = [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a"} and p.stat().st_size > 0]
+    def list_projects() -> list[dict]:
+        items: list[tuple[float, dict]] = []
+        for d in workdir.iterdir():
+            if not d.is_dir() or d.name.startswith(".") or d.name in ("work", "output", "temp"):
+                continue
+            vid = find_project_video(d)
+            if not vid and not (d / "vi.srt").exists() and not (d / "source.srt").exists():
+                continue
+            meta_p = d / ".project.json"
+            label = d.name
+            if meta_p.exists():
+                try:
+                    label = json.loads(meta_p.read_text(encoding="utf-8")).get("name") or d.name
+                except Exception:
+                    pass
+            mtime = vid.stat().st_mtime if vid else d.stat().st_mtime
+            items.append((mtime, {"slug": d.name, "label": f"{label} ({d.name})" if label != d.name else d.name, "name": label}))
+        items.sort(key=lambda it: it[0], reverse=True)
+        return [it[1] for it in items]
+
+    def find_project_output(pdir: Path) -> tuple[str, float]:
+        outs = [
+            p for p in pdir.iterdir()
+            if p.is_file() and p.suffix.lower() in OUT_EXTS and not p.stem.startswith("source") and p.stat().st_size > 0
+        ]
         if not outs:
             return "", 0
         newest = max(outs, key=lambda p: p.stat().st_mtime)
-        return f"output/{newest.name}", newest.stat().st_mtime
+        return f"{pdir.name}/{newest.name}", newest.stat().st_mtime
 
-    with STATE_LOCK:
-        if not JOB_STATE["last_output"]:
-            rel_out, mtime_out = find_existing_output()
+    initial_projects = list_projects()
+    current = {"slug": initial_projects[0]["slug"] if initial_projects else ""}
+    if current["slug"]:
+        rel_out, mtime_out = find_project_output(workdir / current["slug"])
+        with STATE_LOCK:
             if rel_out:
                 JOB_STATE["last_output"] = rel_out
                 JOB_STATE["last_output_ts"] = mtime_out
+
+    def active_dir() -> Path | None:
+        slug = current["slug"]
+        if not slug:
+            return None
+        d = workdir / slug
+        return d if d.exists() else None
 
     def resolve_gemini_keys(supplied: str = "") -> list[str]:
         keys_file = workdir / ".gemini_keys.json"
@@ -744,11 +886,11 @@ def make_handler(workdir: Path):
                 return saved_one
         return collect_gemini_keys()
 
-    def validate_before_render(body: dict) -> tuple[bool, str, Path | None]:
-        vi_srt = work / "vi.srt"
-        src_srt = work / "source.srt"
+    def validate_before_render(body: dict, pdir: Path) -> tuple[bool, str, Path | None]:
+        vi_srt = pdir / "vi.srt"
+        src_srt = pdir / "source.srt"
         if not vi_srt.exists():
-            return False, "Chưa có bản dịch tiếng Việt (work/vi.srt)! Hãy chạy 'Tách thoại' rồi 'Dịch sang tiếng Việt' trước khi render.", None
+            return False, "Chưa có bản dịch tiếng Việt (vi.srt)! Hãy chạy 'Tách thoại' rồi 'Dịch sang tiếng Việt' trước khi render.", None
         if src_srt.exists() and src_srt.stat().st_mtime > vi_srt.stat().st_mtime + 1.0:
             return False, "Thoại gốc (source.srt) mới hơn bản dịch (vi.srt)! Hãy bấm 'Dịch sang tiếng Việt' lại trước khi render.", None
 
@@ -759,7 +901,7 @@ def make_handler(workdir: Path):
             ok, msg = check_gemini_cached(keys, model)
             if not ok:
                 return False, f"Kiểm tra API trước khi render thất bại: {msg}", None
-            meta_file = work / ".srt_meta.json"
+            meta_file = pdir / ".srt_meta.json"
             if meta_file.exists():
                 try:
                     meta = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -768,8 +910,6 @@ def make_handler(workdir: Path):
                 except Exception:
                     pass
         return True, "OK", vi_srt
-
-    current = {"video": find_existing_video()}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):  # noqa: A002
@@ -805,20 +945,35 @@ def make_handler(workdir: Path):
                 if payload.get("running") and payload.get("started_at"):
                     payload["elapsed_s"] = round(max(0.0, time.time() - float(payload["started_at"])), 1)
                 keys = resolve_gemini_keys()
+                projects = list_projects()
+                pdir = active_dir()
+                vid = find_project_video(pdir) if pdir else None
                 payload["has_gemini_key"] = bool(keys)
                 payload["gemini_key_count"] = len(keys)
-                payload["video"] = str(current["video"].name) if current["video"] and current["video"].exists() else ""
+                payload["projects"] = projects
+                payload["project"] = current["slug"]
+                payload["video"] = ""
+                if pdir and vid:
+                    meta_p = pdir / ".project.json"
+                    if meta_p.exists():
+                        try:
+                            payload["video"] = json.loads(meta_p.read_text(encoding="utf-8")).get("name") or vid.name
+                        except Exception:
+                            payload["video"] = vid.name
+                    else:
+                        payload["video"] = vid.name
                 self._send_json(payload)
                 return
 
             if parsed.path == "/api/frame":
-                vid = current["video"]
-                if not vid or not vid.exists():
+                pdir = active_dir()
+                vid = find_project_video(pdir) if pdir else None
+                if not pdir or not vid or not vid.exists():
                     self.send_error(404, "No video loaded")
                     return
                 qs = urllib.parse.parse_qs(parsed.query)
                 t = qs.get("t", ["2.0"])[0]
-                frame_path = work / "_ui_frame.jpg"
+                frame_path = temp_dir / f"{pdir.name}_frame.jpg"
                 subprocess.run(
                     [ffmpeg_exe(), "-y", "-loglevel", "error", "-ss", t, "-i", str(vid), "-frames:v", "1", "-q:v", "2", str(frame_path)],
                     check=False,
@@ -835,6 +990,7 @@ def make_handler(workdir: Path):
                 return
 
             if parsed.path == "/api/srt":
+                pdir = active_dir()
                 def load_list(p: Path) -> list[dict]:
                     if not p.exists():
                         return []
@@ -849,7 +1005,10 @@ def make_handler(workdir: Path):
                         })
                     return out
 
-                self._send_json({"source": load_list(work / "source.srt"), "vi": load_list(work / "vi.srt")})
+                if not pdir:
+                    self._send_json({"source": [], "vi": []})
+                else:
+                    self._send_json({"source": load_list(pdir / "source.srt"), "vi": load_list(pdir / "vi.srt")})
                 return
 
             if parsed.path.startswith("/media/"):
@@ -876,8 +1035,14 @@ def make_handler(workdir: Path):
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/api/upload":
                 fname = urllib.parse.unquote(self.headers.get("X-Filename", "input.mp4"))
-                safe_name = Path(fname).name or "input.mp4"
-                dest = work / safe_name
+                orig_name = Path(fname).name or "input.mp4"
+                ext = Path(orig_name).suffix.lower()
+                if ext not in VIDEO_EXTS:
+                    ext = ".mp4"
+                slug = slugify_name(orig_name)
+                pdir = workdir / slug
+                pdir.mkdir(parents=True, exist_ok=True)
+                dest = pdir / f"source{ext}"
                 length = int(self.headers.get("Content-Length", "0"))
                 with open(dest, "wb") as f:
                     rem = length
@@ -887,14 +1052,58 @@ def make_handler(workdir: Path):
                             break
                         f.write(chunk)
                         rem -= len(chunk)
-                current["video"] = dest
-                for stale in (work / "source.srt", work / "vi.srt", work / ".srt_meta.json"):
+                (pdir / ".project.json").write_text(json.dumps({"name": orig_name}, ensure_ascii=False), encoding="utf-8")
+                for stale in (pdir / "source.srt", pdir / "vi.srt", pdir / ".srt_meta.json"):
                     if stale.exists():
                         stale.unlink()
-                self._send_json({"video": dest.name})
+                current["slug"] = slug
+                with STATE_LOCK:
+                    JOB_STATE["last_output"] = ""
+                    JOB_STATE["last_output_ts"] = 0
+                self._send_json({"ok": True, "project": slug, "video": orig_name, "projects": list_projects()})
                 return
 
             body = self._read_json()
+            if parsed.path == "/api/select_project":
+                slug = (body.get("project") or "").strip()
+                pdir = workdir / slug
+                if not slug or not pdir.is_dir():
+                    self._send_json({"error": "Không tìm thấy thư mục video."}, status=404)
+                    return
+                current["slug"] = slug
+                rel_out, mtime_out = find_project_output(pdir)
+                with STATE_LOCK:
+                    JOB_STATE["last_output"] = rel_out
+                    JOB_STATE["last_output_ts"] = mtime_out
+                vid = find_project_video(pdir)
+                vname = vid.name if vid else slug
+                meta_p = pdir / ".project.json"
+                if meta_p.exists():
+                    try:
+                        vname = json.loads(meta_p.read_text(encoding="utf-8")).get("name") or vname
+                    except Exception:
+                        pass
+                self._send_json({"ok": True, "project": slug, "video": vname})
+                return
+
+            if parsed.path == "/api/delete_project":
+                slug = (body.get("project") or "").strip()
+                pdir = (workdir / slug).resolve()
+                if slug and workdir.resolve() in pdir.parents and pdir.is_dir():
+                    shutil.rmtree(pdir, ignore_errors=True)
+                projects = list_projects()
+                current["slug"] = projects[0]["slug"] if projects else ""
+                with STATE_LOCK:
+                    if current["slug"]:
+                        rel_out, mtime_out = find_project_output(workdir / current["slug"])
+                        JOB_STATE["last_output"] = rel_out
+                        JOB_STATE["last_output_ts"] = mtime_out
+                    else:
+                        JOB_STATE["last_output"] = ""
+                        JOB_STATE["last_output_ts"] = 0
+                self._send_json({"ok": True, "project": current["slug"], "projects": projects, "video": projects[0]["name"] if projects else ""})
+                return
+
             if parsed.path == "/api/upload_env":
                 content = body.get("content") or ""
                 model = (body.get("model") or "gemini-3.5-flash-lite").strip()
@@ -925,24 +1134,29 @@ def make_handler(workdir: Path):
                 self._send_json({"ok": ok, "message": msg, "short": short_msg, "error": "" if ok else msg}, status=200 if ok else 400)
                 return
 
-            vid = current["video"]
+            pdir = active_dir()
+            if not pdir:
+                self._send_json({"error": "Chưa chọn hoặc tải video nào lên."}, status=400)
+                return
+
             if parsed.path == "/api/save_srt":
                 entries = [SrtEntry(e["index"], e["start_ms"], e["end_ms"], e["text"]) for e in body.get("entries", [])]
-                vi_path = work / "vi.srt"
+                vi_path = pdir / "vi.srt"
                 vi_path.write_text(format_srt(entries), encoding="utf-8")
-                (work / ".srt_meta.json").write_text(
+                (pdir / ".srt_meta.json").write_text(
                     json.dumps({"backend": "manual", "vi_mtime": vi_path.stat().st_mtime}, ensure_ascii=False),
                     encoding="utf-8",
                 )
                 self._send_json({"ok": True})
                 return
 
+            vid = find_project_video(pdir)
             if parsed.path == "/api/dub_audio":
-                ok, msg, srt_file = validate_before_render(body)
+                ok, msg, srt_file = validate_before_render(body, pdir)
                 if not ok or srt_file is None:
                     self._send_json({"error": msg}, status=400)
                     return
-                out_file = out_dir / "dubbed_voice.mp3"
+                out_file = pdir / "dubbed_voice.mp3"
                 raw_rate = (body.get("rate") or "").strip() or "+0%"
                 vid_arg = str(vid) if vid and vid.exists() else "-"
                 cmd = [
@@ -958,21 +1172,21 @@ def make_handler(workdir: Path):
                     "--rate",
                     raw_rate,
                 ]
-                run_job(cmd, "output/dubbed_voice.mp3", job_name="Xuất Audio Lồng Tiếng (.mp3)")
+                run_job(cmd, f"{pdir.name}/dubbed_voice.mp3", job_name="Xuất Audio Lồng Tiếng (.mp3)")
                 self._send_json({"started": True})
                 return
 
             if not vid or not vid.exists():
-                self._send_json({"error": "No video uploaded"}, status=400)
+                self._send_json({"error": "Chưa có file video trong thư mục này."}, status=400)
                 return
 
             if parsed.path == "/api/transcribe":
-                cmd = [sys.executable, str(SCRIPTS_DIR / "transcribe.py"), str(vid), "--output", str(work / "source.srt"), "--model", body.get("model", "small"), "--device", body.get("device", "auto")]
+                cmd = [sys.executable, str(SCRIPTS_DIR / "transcribe.py"), str(vid), "--output", str(pdir / "source.srt"), "--model", body.get("model", "small"), "--device", body.get("device", "auto")]
                 if body.get("lang"):
                     cmd += ["--lang", body["lang"]]
                 run_job(cmd, job_name="Tách thoại (Whisper)")
             elif parsed.path == "/api/translate":
-                src_srt = work / "source.srt"
+                src_srt = pdir / "source.srt"
                 if not src_srt.exists():
                     self._send_json({"error": "Chưa có file thoại gốc (source.srt)! Hãy bấm 'Tách thoại (0 token)' trước."}, status=400)
                     return
@@ -984,7 +1198,7 @@ def make_handler(workdir: Path):
                     str(SCRIPTS_DIR / "translate_srt.py"),
                     str(src_srt),
                     "--output",
-                    str(work / "vi.srt"),
+                    str(pdir / "vi.srt"),
                     "--backend",
                     backend,
                     "--model",
@@ -1005,21 +1219,21 @@ def make_handler(workdir: Path):
                     extra_env["GEMINI_API_KEY"] = keys[0]
                 run_job(cmd, extra_env=extra_env, job_name=f"Dịch phụ đề ({backend})")
             elif parsed.path == "/api/render_sub":
-                ok, msg, srt_file = validate_before_render(body)
+                ok, msg, srt_file = validate_before_render(body, pdir)
                 if not ok or srt_file is None:
                     self._send_json({"error": msg}, status=400)
                     return
-                out_file = out_dir / "vietsub.mp4"
+                out_file = pdir / "vietsub.mp4"
                 cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(vid), str(srt_file), "--output", str(out_file), "--mask-mode", body.get("maskMode", "none")]
                 if body.get("maskBox"):
                     cmd += ["--mask-box", body["maskBox"]]
-                run_job(cmd, "output/vietsub.mp4", job_name="Xuất VietSub MP4")
+                run_job(cmd, f"{pdir.name}/vietsub.mp4", job_name="Xuất VietSub MP4")
             elif parsed.path == "/api/dub":
-                ok, msg, srt_file = validate_before_render(body)
+                ok, msg, srt_file = validate_before_render(body, pdir)
                 if not ok or srt_file is None:
                     self._send_json({"error": msg}, status=400)
                     return
-                out_file = out_dir / "dubbed.mp4"
+                out_file = pdir / "dubbed.mp4"
                 raw_rate = (body.get("rate") or "").strip() or "+0%"
                 cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(vid), str(srt_file), "--output", str(out_file), "--voice", body.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
                 if body.get("separateVocals"):
@@ -1028,7 +1242,7 @@ def make_handler(workdir: Path):
                     cmd += ["--with-sub", "--mask-mode", body.get("maskMode", "none")]
                     if body.get("maskBox"):
                         cmd += ["--mask-box", body["maskBox"]]
-                run_job(cmd, "output/dubbed.mp4", job_name="Xuất Lồng Tiếng MP4")
+                run_job(cmd, f"{pdir.name}/dubbed.mp4", job_name="Xuất Lồng Tiếng MP4")
             self._send_json({"started": True})
 
     return Handler
@@ -1036,7 +1250,7 @@ def make_handler(workdir: Path):
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Launch local Web UI for video-translate")
-    ap.add_argument("--workdir", default=".", help="Workspace folder containing work/ and output/")
+    ap.add_argument("--workdir", default=".", help="Workspace folder containing per-video project folders")
     ap.add_argument("--port", type=int, default=8765, help="Local HTTP port")
     ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
     args = ap.parse_args()
