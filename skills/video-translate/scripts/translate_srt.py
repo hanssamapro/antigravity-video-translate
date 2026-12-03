@@ -235,12 +235,39 @@ def _extract_json_mapping(raw: str) -> dict:
     return json.loads(txt)
 
 
+def build_translation_instructions(genre: str, custom_prompt: str | None = None) -> str:
+    g = (genre or "").strip()
+    is_auto = not g or g.lower() == "auto"
+    lines = [
+        "Bạn là biên dịch viên phim và đạo diễn lồng tiếng Việt chuyên nghiệp.",
+    ]
+    if is_auto:
+        lines.append(
+            "Chế độ ngữ cảnh: TỰ ĐỘNG phân tích toàn bộ nội dung SRT gốc để xác định đúng chủ đề/thể loại "
+            "(vd: giải thích kiến thức, review, hài, drama, cổ trang...), giọng điệu và mối quan hệ xưng hô tự nhiên nhất."
+        )
+    else:
+        lines.append(f"Gợi ý văn phong / thể loại: {g}.")
+    if custom_prompt and custom_prompt.strip():
+        lines.append(f"Yêu cầu riêng của người dùng (ƯU TIÊN TUYỆT ĐỐI): {custom_prompt.strip()}")
+    lines.extend([
+        "Quy tắc bắt buộc:",
+        "1. Đọc toàn bộ hội thoại/ngữ cảnh đã cung cấp trước khi dịch để hiểu mạch truyện, thuật ngữ chuyên ngành và giữ xưng hô nhất quán từ đầu đến cuối.",
+        "2. Tuyệt đối KHÔNG dịch word-by-word máy móc. Chuyển ngữ tự nhiên, đúng nghĩa tiếng lóng/thành ngữ (vd: '戴帽子/戴绿帽' = 'cắm sừng', '男闺蜜' = 'bạn thân khác giới', '废物' = 'đồ vô dụng').",
+        "3. Nếu một câu bị Whisper ngắt qua 2 dòng liên tiếp, hãy dựa vào mạch câu liền kề để dịch trọn nghĩa đúng ngữ pháp tiếng Việt rồi phân bổ hợp lý theo từng key.",
+        "4. Độ dài câu dịch phải GỌN, tự nhiên theo khẩu ngữ và khớp với thời lượng `sec` (khoảng 3-4 âm tiết/giây) để đọc thuyết minh/lồng tiếng không bị quá nhanh.",
+        "5. Trả về DUY NHẤT một JSON object map chính xác key số thứ tự sang chuỗi tiếng Việt.",
+    ])
+    return "\n".join(lines)
+
+
 def translate_gemini(
     entries: list[SrtEntry],
     model: str,
     genre: str,
     api_key: str | None = None,
     env_file: str | None = None,
+    custom_prompt: str | None = None,
     batch_size: int = 60,
 ) -> list[SrtEntry]:
     keys = collect_gemini_keys(api_key, env_file)
@@ -254,15 +281,9 @@ def translate_gemini(
     def build_url(m: str, key: str) -> str:
         return f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(m)}:generateContent?key={urllib.parse.quote(key)}"
 
-    system_instruction = (
-        "Bạn là biên dịch viên phim và đạo diễn lồng tiếng Việt chuyên nghiệp.\n"
-        f"Văn phong yêu cầu: {genre}.\n"
-        "Quy tắc bắt buộc:\n"
-        "1. Đọc toàn bộ hội thoại để hiểu rõ ngữ cảnh, mối quan hệ nhân vật, giữ xưng hô nhất quán xuyên suốt (vd: anh - em, tôi - cô, huynh - muội).\n"
-        "2. Tuyệt đối KHÔNG dịch word-by-word máy móc. Phải chuyển ngữ tự nhiên, đúng nghĩa tiếng lóng/thành ngữ (vd: '戴帽子/戴绿帽' = 'cắm sừng', '男闺蜜' = 'bạn thân khác giới', '废物' = 'đồ vô dụng').\n"
-        "3. Độ dài câu dịch phải GỌN, tự nhiên theo khẩu ngữ và khớp với thời lượng `sec` (khoảng 3-4 âm tiết/giây) để đọc thuyết minh/lồng tiếng không bị nói quá nhanh.\n"
-        "4. Trả về DUY NHẤT một JSON object map chính xác key số thứ tự sang chuỗi tiếng Việt."
-    )
+    system_instruction = build_translation_instructions(genre, custom_prompt)
+    # Full script outline (up to 160 lines) gives Gemini complete context from line 1
+    full_outline = "\n".join(f"[{e.index}] {e.text}" for e in entries[:160])
 
     out: list[SrtEntry] = []
     prev_context: list[dict[str, str]] = []
@@ -280,9 +301,11 @@ def translate_gemini(
             }
             for e in chunk
         }
-        prompt_parts = []
+        prompt_parts = [
+            "Toàn bộ nội dung SRT gốc (đọc trước để nắm đúng bối cảnh, chủ đề & xưng hô):\n" + full_outline
+        ]
         if prev_context:
-            prompt_parts.append("Ngữ cảnh các câu ngay trước đó (để giữ đúng mạch xưng hô):\n" + json.dumps(prev_context, ensure_ascii=False))
+            prompt_parts.append("Bản dịch các câu ngay trước đó (để giữ đúng mạch xưng hô):\n" + json.dumps(prev_context, ensure_ascii=False))
         prompt_parts.append("Dịch các câu thoại sau sang tiếng Việt:\n" + json.dumps(items, ensure_ascii=False))
 
         req_body = json.dumps({
@@ -376,6 +399,7 @@ def translate_llm(
     model: str,
     genre: str,
     base_url: str | None,
+    custom_prompt: str | None = None,
     batch_size: int = 25,
 ) -> list[SrtEntry]:
     if backend == "ollama":
@@ -388,17 +412,18 @@ def translate_llm(
         url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
+    instructions = build_translation_instructions(genre, custom_prompt)
+    full_outline = "\n".join(f"[{e.index}] {e.text}" for e in entries[:120])
     out: list[SrtEntry] = []
     for i in range(0, len(entries), batch_size):
         chunk = entries[i : i + batch_size]
         pct = int(10 + (i / max(1, len(entries))) * 80)
-        emit_progress(pct, f"Đang dịch Gemini cụm {i + 1}–{min(len(entries), i + len(chunk))}/{len(entries)}...")
+        emit_progress(pct, f"Đang dịch LLM cụm {i + 1}–{min(len(entries), i + len(chunk))}/{len(entries)}...")
         payload = {str(e.index): e.text for e in chunk}
         prompt = (
-            f"Translate these video subtitles into natural Vietnamese matching genre '{genre}'. "
-            "Keep each line concise and punchy for subtitles/dubbing. "
-            "Return ONLY a JSON object mapping the exact string keys to Vietnamese strings.\n\n"
-            + json.dumps(payload, ensure_ascii=False)
+            f"{instructions}\n\n"
+            f"Ngữ cảnh toàn bộ SRT gốc:\n{full_outline}\n\n"
+            f"Dịch cụm sau sang tiếng Việt:\n{json.dumps(payload, ensure_ascii=False)}"
         )
         raw = _llm_chat(url, headers, model, prompt).strip()
         mapping = _extract_json_mapping(raw)
@@ -416,7 +441,8 @@ def main() -> None:
     ap.add_argument("--src", default="zh-CN", help="Source language code for Google backend (e.g. zh-CN, en, auto)")
     ap.add_argument("--dest", default="vi", help="Target language code for Google backend")
     ap.add_argument("--model", default="gemini-3.5-flash-lite", help="Model name for gemini/ollama/openai backend")
-    ap.add_argument("--genre", default="đời thường / ngôn tình / drama (xưng hô anh - em tự nhiên)", help="Tone/genre hint for AI translation")
+    ap.add_argument("--genre", default="auto", help="Style preset or 'auto' to infer context from source SRT")
+    ap.add_argument("--custom-prompt", default="", help="Custom user prompt/instructions for translation style & context")
     ap.add_argument("--api-key", default=None, help="One or multiple comma-separated Gemini API keys")
     ap.add_argument("--env-file", default=None, help="Path to .env or .txt file containing Gemini API key(s)")
     ap.add_argument("--base-url", default=None, help="Custom OpenAI-compatible base URL")
@@ -439,11 +465,11 @@ def main() -> None:
         sys.exit(f"No subtitle entries found in {src_path}")
 
     if args.backend == "gemini":
-        translated = translate_gemini(entries, args.model, args.genre, args.api_key, args.env_file)
+        translated = translate_gemini(entries, args.model, args.genre, args.api_key, args.env_file, args.custom_prompt)
     elif args.backend == "google":
         translated = translate_google(entries, args.src, args.dest)
     else:
-        translated = translate_llm(entries, args.backend, args.model, args.genre, args.base_url)
+        translated = translate_llm(entries, args.backend, args.model, args.genre, args.base_url, args.custom_prompt)
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)

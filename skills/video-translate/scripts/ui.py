@@ -160,7 +160,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .card h2 { margin: 0 0 10px; font-size: 15px; color: var(--accent); display: flex; justify-content: space-between; align-items: center; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
   label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
-  input, select { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  input, select, textarea { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  textarea { width: 100%; resize: vertical; line-height: 1.4; }
   button { background: #0284c7; color: #fff; border: none; border-radius: 6px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
   button:hover { background: #0369a1; }
   button.secondary { background: #334155; }
@@ -313,9 +314,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
         </div>
         <div class="row">
-          <label id="genreWrap">Văn phong dịch
+          <label id="genreWrap">Gợi ý văn phong (Preset thêm)
             <select id="trGenre">
-              <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)" selected>Drama / Ngôn tình (anh - em)</option>
+              <option value="auto" selected>Tự động theo ngữ cảnh SRT gốc (Khuyên dùng)</option>
+              <option value="đời thường / ngôn tình / drama tình cảm (xưng hô anh - em, tôi - cô tự nhiên)">Drama / Ngôn tình (anh - em)</option>
               <option value="tu tiên / cổ trang (huynh - muội, tại hạ - các hạ, sư phụ - đồ nhi)">Tu tiên / Cổ trang</option>
               <option value="công sở / đời thường hài hước, bắt trend TikTok tự nhiên">Hài hước / Đời thường</option>
               <option value="thú cưng nhân hóa hài hước (con sen - trẫm - tui)">Thú cưng nhân hóa</option>
@@ -323,8 +325,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="review / thuyết minh kiến thức mạch lạc, nhấn hook">Review / Thuyết minh</option>
             </select>
           </label>
-          <button data-job-btn="1" onclick="runTranslate()">Dịch sang tiếng Việt</button>
-          <button class="secondary" onclick="loadSrts()">Tải lại SRT</button>
+          <button data-job-btn="1" onclick="runTranslate()" style="margin-top:16px;">Dịch sang tiếng Việt</button>
+          <button class="secondary" onclick="loadSrts()" style="margin-top:16px;">Tải lại SRT</button>
+        </div>
+        <div class="row" id="customPromptWrap">
+          <label style="width:100%;">Prompt ngữ cảnh / yêu cầu dịch riêng (tùy chọn — AI tự phân tích SRT gốc nếu để trống)
+            <textarea id="customPrompt" rows="2" placeholder="VD: Video hướng dẫn luật cờ vây, xưng hô tôi/bạn, giữ thuật ngữ chuẩn (khí, mắt, cướp); hoặc nhân vật A gọi B là sư tỷ, giọng hài ngắn gọn..."></textarea>
+          </label>
         </div>
       </div>
 
@@ -547,7 +554,9 @@ function toggleTranslateFields() {
   document.getElementById('uploadEnvBtn').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('checkGeminiBtn').style.display = b === 'gemini' ? '' : 'none';
   document.getElementById('ollamaModelWrap').style.display = b === 'ollama' ? '' : 'none';
-  document.getElementById('genreWrap').style.display = (b === 'gemini' || b === 'ollama') ? '' : 'none';
+  const showCtx = (b === 'gemini' || b === 'ollama');
+  document.getElementById('genreWrap').style.display = showCtx ? '' : 'none';
+  document.getElementById('customPromptWrap').style.display = showCtx ? '' : 'none';
 }
 
 async function uploadEnvFile() {
@@ -610,6 +619,7 @@ function runTranslate() {
     backend: b,
     model,
     genre: document.getElementById('trGenre').value,
+    customPrompt: document.getElementById('customPrompt').value.trim(),
     apiKey: document.getElementById('geminiKey').value.trim(),
     src: document.getElementById('srcLang').value || 'auto'
   });
@@ -796,6 +806,16 @@ setInterval(async () => {
     }
   } catch {}
 }, 900);
+try {
+  const savedGenre = localStorage.getItem('vt_tr_genre');
+  if (savedGenre && Array.from(document.getElementById('trGenre').options).some(o => o.value === savedGenre)) {
+    document.getElementById('trGenre').value = savedGenre;
+  }
+  const savedPrompt = localStorage.getItem('vt_custom_prompt');
+  if (savedPrompt !== null) document.getElementById('customPrompt').value = savedPrompt;
+  document.getElementById('trGenre').addEventListener('change', e => localStorage.setItem('vt_tr_genre', e.target.value));
+  document.getElementById('customPrompt').addEventListener('input', e => localStorage.setItem('vt_custom_prompt', e.target.value));
+} catch {}
 toggleTranslateFields();
 </script>
 </body>
@@ -1192,7 +1212,8 @@ def make_handler(workdir: Path):
                     return
                 backend = body.get("backend", "gemini")
                 model = body.get("model", "gemini-3.5-flash-lite" if backend == "gemini" else "qwen2.5:7b")
-                genre = body.get("genre", "đời thường / ngôn tình / drama")
+                genre = body.get("genre", "auto")
+                custom_prompt = (body.get("customPrompt") or "").strip()
                 cmd = [
                     sys.executable,
                     str(SCRIPTS_DIR / "translate_srt.py"),
@@ -1206,6 +1227,8 @@ def make_handler(workdir: Path):
                     "--genre",
                     genre,
                 ]
+                if custom_prompt:
+                    cmd += ["--custom-prompt", custom_prompt]
                 if body.get("src"):
                     cmd += ["--src", "zh-CN" if body["src"] == "zh" else body["src"]]
                 extra_env = {}
