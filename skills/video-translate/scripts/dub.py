@@ -15,9 +15,11 @@ from pathlib import Path
 
 from common import (
     SrtEntry,
+    add_video_polish_args,
     append_intro_outro_filter,
     build_ass,
     build_custom_bgm_filter,
+    compose_video_polish_filter,
     compute_cue_slot_ms,
     emit_progress,
     ensure_demucs_stems,
@@ -215,6 +217,7 @@ def main() -> None:
     ap.add_argument("--clean-metadata", action="store_true", help="Strip upstream metadata tags before export")
     ap.add_argument("--meta-title", default="", help="Optional clean metadata title")
     ap.add_argument("--meta-author", default="", help="Optional clean metadata artist/channel")
+    add_video_polish_args(ap)
     args = ap.parse_args()
 
     try:
@@ -297,10 +300,10 @@ def main() -> None:
                 )
 
             emit_progress(52, "Đang render video & trộn âm thanh...")
-            vf = ""
+            main_fps = probe_fps(video)
+            mask_vf = ""
             if args.with_sub:
-                (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
-                vf = build_video_filter(
+                mask_vf = build_video_filter(
                     args.mask_mode,
                     args.mask_box,
                     width,
@@ -310,14 +313,33 @@ def main() -> None:
                     mask_always=args.mask_always,
                     feather_px=args.feather,
                     mask_dir=tmp_dir,
+                    apply_ass=False,
+                    out_pad="[vmask]",
                 )
-                if "[v]" not in vf:
-                    vf = f"[0:v]{vf}[v]"
+            vf, final_w, final_h = compose_video_polish_filter(
+                video,
+                width,
+                height,
+                dur_s,
+                mask_filter=mask_vf,
+                auto_crop=args.auto_crop,
+                crop_pct=args.crop_pct,
+                layout=args.layout,
+                color_preset=args.color_preset,
+                brightness=args.brightness,
+                contrast=args.contrast,
+                saturation=args.saturation,
+                sharpness=args.sharpness,
+                fade_sec=args.fade_sec,
+                ass_filename="sub.ass" if args.with_sub else None,
+            )
+            if args.with_sub:
+                (tmp_dir / "sub.ass").write_text(build_ass(entries, final_w, final_h), encoding="utf-8")
 
             if intro_path or outro_path:
-                main_v_pad = "[v]" if args.with_sub else "[0:v]"
+                main_v_pad = "[v]" if vf else "[0:v]"
                 extra_in, concat_fc, out_v, out_a, total_dur_s = append_intro_outro_filter(
-                    main_v_pad, "[aout]", width, height, probe_fps(video), dur_s, intro_path, outro_path, next_idx
+                    main_v_pad, "[aout]", final_w, final_h, main_fps, dur_s, intro_path, outro_path, next_idx
                 )
                 cmd += extra_in
                 fc = ";".join(part for part in (vf, af, concat_fc) if part)
@@ -333,10 +355,13 @@ def main() -> None:
                     crf=args.crf,
                     encoder=args.encoder,
                     tail_args=[*meta_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+                    keyframe_sec=args.keyframe_sec,
+                    fps=main_fps,
                 )
-            elif args.with_sub:
-                fc = f"{vf};{af}"
-                cmd_prefix = [*cmd, "-filter_complex", fc, "-map", "[v]", "-map", "[aout]"]
+            elif vf or args.keyframe_sec > 0:
+                fc = f"{vf};{af}" if vf else af
+                map_v = "[v]" if vf else "0:v"
+                cmd_prefix = [*cmd, "-filter_complex", fc, "-map", map_v, "-map", "[aout]"]
                 tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", *([] if bgm_path else ["-shortest"]), "-movflags", "+faststart"]
                 run_video_render_with_fallback(
                     cmd_prefix,
@@ -349,6 +374,8 @@ def main() -> None:
                     crf=args.crf,
                     encoder=args.encoder,
                     tail_args=tail,
+                    keyframe_sec=args.keyframe_sec,
+                    fps=main_fps,
                 )
             else:
                 tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", *([] if bgm_path else ["-shortest"]), "-movflags", "+faststart", str(tmp_out)]

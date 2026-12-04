@@ -1000,6 +1000,56 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <input type="text" id="metaAuthor" placeholder="Tên kênh của bạn" />
               </label>
             </div>
+            <div style="border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:8px;">
+              <div class="form-3" style="align-items:end;">
+                <label>Khung hình (Layout)
+                  <select id="layoutMode">
+                    <option value="keep">Giữ nguyên gốc</option>
+                    <option value="9x16">Đóng khung dọc 9:16 (Nền mờ)</option>
+                  </select>
+                </label>
+                <label>Cắt viền 4 cạnh (%)
+                  <input type="number" id="cropPct" value="0" min="0" max="15" step="1" />
+                </label>
+                <label class="inline-check" style="padding-bottom:6px;"><input type="checkbox" id="autoCrop" /> Tự cắt viền đen</label>
+              </div>
+              <div class="form-3" style="align-items:end;">
+                <label>Bộ lọc màu
+                  <select id="colorPreset" onchange="applyColorPreset()">
+                    <option value="none">Gốc (Không chỉnh)</option>
+                    <option value="vivid">Tươi sáng (Vivid)</option>
+                    <option value="cinema">Điện ảnh (Cinema)</option>
+                    <option value="crisp">Trong &amp; Nét (Crisp)</option>
+                    <option value="warm">Ấm áp (Warm)</option>
+                  </select>
+                </label>
+                <label>Keyframe (GOP)
+                  <select id="keyframeSec">
+                    <option value="0">Mặc định</option>
+                    <option value="1">Mỗi 1 giây</option>
+                    <option value="2">Mỗi 2 giây (Chuẩn Web)</option>
+                    <option value="4">Mỗi 4 giây</option>
+                  </select>
+                </label>
+                <label>Fade đầu/cuối (giây)
+                  <input type="number" id="fadeSec" value="0" min="0" max="2.0" step="0.1" />
+                </label>
+              </div>
+              <div class="form-4">
+                <label>Sáng
+                  <input type="number" id="colBrightness" value="0" min="-0.5" max="0.5" step="0.01" />
+                </label>
+                <label>Tương phản
+                  <input type="number" id="colContrast" value="1.0" min="0.5" max="2.0" step="0.02" />
+                </label>
+                <label>Bão hòa màu
+                  <input type="number" id="colSaturation" value="1.0" min="0.0" max="2.5" step="0.05" />
+                </label>
+                <label>Độ nét
+                  <input type="number" id="colSharpness" value="0.0" min="0.0" max="1.5" step="0.05" />
+                </label>
+              </div>
+            </div>
           </div>
         </details>
         <div class="form-3">
@@ -1426,6 +1476,30 @@ async function ensureViSrtSynced() {
   return true;
 }
 
+const COLOR_PRESET_VALS = {
+  none: [0, 1.0, 1.0, 0.0],
+  vivid: [0.03, 1.08, 1.15, 0.40],
+  cinema: [-0.02, 1.12, 0.94, 0.30],
+  crisp: [0.02, 1.05, 1.06, 0.65],
+  warm: [0.02, 1.06, 1.10, 0.25]
+};
+
+function applyColorPreset() {
+  const p = document.getElementById('colorPreset').value;
+  const vals = COLOR_PRESET_VALS[p] || COLOR_PRESET_VALS.none;
+  document.getElementById('colBrightness').value = vals[0];
+  document.getElementById('colContrast').value = vals[1];
+  document.getElementById('colSaturation').value = vals[2];
+  document.getElementById('colSharpness').value = vals[3];
+  try {
+    localStorage.setItem('vt_color_preset', p);
+    localStorage.setItem('vt_col_b', vals[0]);
+    localStorage.setItem('vt_col_c', vals[1]);
+    localStorage.setItem('vt_col_s', vals[2]);
+    localStorage.setItem('vt_col_sh', vals[3]);
+  } catch {}
+}
+
 function collectExportOpts() {
   return {
     introMode: document.getElementById('introMode').value,
@@ -1434,7 +1508,17 @@ function collectExportOpts() {
     bgmVolume: parseFloat(document.getElementById('bgmVolume').value || '0.30'),
     cleanMetadata: document.getElementById('cleanMetadata').checked,
     metaTitle: document.getElementById('metaTitle').value.trim(),
-    metaAuthor: document.getElementById('metaAuthor').value.trim()
+    metaAuthor: document.getElementById('metaAuthor').value.trim(),
+    layout: document.getElementById('layoutMode').value,
+    cropPct: parseFloat(document.getElementById('cropPct').value || '0'),
+    autoCrop: document.getElementById('autoCrop').checked,
+    colorPreset: document.getElementById('colorPreset').value,
+    brightness: parseFloat(document.getElementById('colBrightness').value || '0'),
+    contrast: parseFloat(document.getElementById('colContrast').value || '1'),
+    saturation: parseFloat(document.getElementById('colSaturation').value || '1'),
+    sharpness: parseFloat(document.getElementById('colSharpness').value || '0'),
+    keyframeSec: parseFloat(document.getElementById('keyframeSec').value || '0'),
+    fadeSec: parseFloat(document.getElementById('fadeSec').value || '0')
   };
 }
 
@@ -1779,15 +1863,28 @@ try {
   restoreSel('introMode', 'vt_intro_mode');
   restoreSel('outroMode', 'vt_outro_mode');
   restoreSel('bgmMode', 'vt_bgm_mode');
-  const savedVol = localStorage.getItem('vt_bgm_vol');
-  if (savedVol !== null) document.getElementById('bgmVolume').value = savedVol;
-  document.getElementById('bgmVolume').addEventListener('input', e => localStorage.setItem('vt_bgm_vol', e.target.value));
-  const savedCleanMeta = localStorage.getItem('vt_clean_meta');
-  if (savedCleanMeta !== null) document.getElementById('cleanMetadata').checked = savedCleanMeta === '1';
-  document.getElementById('cleanMetadata').addEventListener('change', e => localStorage.setItem('vt_clean_meta', e.target.checked ? '1' : '0'));
-  const savedAuthor = localStorage.getItem('vt_meta_author');
-  if (savedAuthor !== null) document.getElementById('metaAuthor').value = savedAuthor;
-  document.getElementById('metaAuthor').addEventListener('input', e => localStorage.setItem('vt_meta_author', e.target.value));
+  restoreSel('layoutMode', 'vt_layout_mode');
+  restoreSel('colorPreset', 'vt_color_preset');
+  restoreSel('keyframeSec', 'vt_keyframe_sec');
+  const bindVal = (id, key, isCheck = false) => {
+    const el = document.getElementById(id);
+    const saved = localStorage.getItem(key);
+    if (saved !== null && el) {
+      if (isCheck) el.checked = saved === '1';
+      else el.value = saved;
+    }
+    if (el) el.addEventListener(isCheck ? 'change' : 'input', e => localStorage.setItem(key, isCheck ? (e.target.checked ? '1' : '0') : e.target.value));
+  };
+  bindVal('bgmVolume', 'vt_bgm_vol');
+  bindVal('cleanMetadata', 'vt_clean_meta', true);
+  bindVal('metaAuthor', 'vt_meta_author');
+  bindVal('cropPct', 'vt_crop_pct');
+  bindVal('autoCrop', 'vt_auto_crop', true);
+  bindVal('fadeSec', 'vt_fade_sec');
+  bindVal('colBrightness', 'vt_col_b');
+  bindVal('colContrast', 'vt_col_c');
+  bindVal('colSaturation', 'vt_col_s');
+  bindVal('colSharpness', 'vt_col_sh');
 } catch {}
 toggleTranslateFields();
 </script>
@@ -2372,6 +2469,24 @@ def make_handler(workdir: Path):
                             except (TypeError, ValueError):
                                 bvol = 0.30
                             flags += ["--bgm-file", str(bgm_p), "--bgm-volume", f"{bvol:.2f}"]
+                        if cfg.get("autoCrop"):
+                            flags.append("--auto-crop")
+                        for cfg_k, cli_k in (
+                            ("cropPct", "--crop-pct"),
+                            ("brightness", "--brightness"),
+                            ("contrast", "--contrast"),
+                            ("saturation", "--saturation"),
+                            ("sharpness", "--sharpness"),
+                            ("fadeSec", "--fade-sec"),
+                            ("keyframeSec", "--keyframe-sec"),
+                        ):
+                            val = cfg.get(cfg_k)
+                            if val is not None and str(val).strip() != "":
+                                flags += [cli_k, str(val)]
+                        if (cfg.get("layout") or "").strip():
+                            flags += ["--layout", cfg["layout"].strip()]
+                        if (cfg.get("colorPreset") or "").strip():
+                            flags += ["--color-preset", cfg["colorPreset"].strip()]
                     if cfg.get("cleanMetadata"):
                         flags.append("--clean-metadata")
                     if (cfg.get("metaTitle") or "").strip():

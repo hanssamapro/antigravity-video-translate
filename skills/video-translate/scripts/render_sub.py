@@ -9,9 +9,11 @@ import tempfile
 from pathlib import Path
 
 from common import (
+    add_video_polish_args,
     append_intro_outro_filter,
     build_ass,
     build_custom_bgm_filter,
+    compose_video_polish_filter,
     emit_progress,
     ensure_demucs_stems,
     ffmpeg_exe,
@@ -86,9 +88,11 @@ def build_video_filter(
     mask_always: bool = False,
     feather_px: int = -1,
     mask_dir: Path | None = None,
+    apply_ass: bool = True,
+    out_pad: str = "[v]",
 ) -> str:
     if mask_mode == "none" or not mask_box:
-        return f"ass={ass_filename}"
+        return f"ass={ass_filename}" if apply_ass else ""
 
     base_mode = mask_mode
     if base_mode.endswith("_always"):
@@ -99,9 +103,10 @@ def build_video_filter(
     if not mask_always and entries is not None:
         expr = build_mask_enable_expr(entries)
         if not expr:
-            return f"ass={ass_filename}"
+            return f"ass={ass_filename}" if apply_ass else ""
         enable_suffix = f":enable='{expr}'"
 
+    ass_suffix = f",ass={ass_filename}" if apply_ass else ""
     x, y, w, h = parse_mask_box(mask_box, width, height)
     if base_mode == "blur":
         blur_r = max(2, min(18, (min(w, h) // 4) - 1))
@@ -112,15 +117,15 @@ def build_video_filter(
                 f"[tmp]crop={w}:{h}:{x}:{y},boxblur={blur_r}:2,format=rgba[blurred];"
                 f"movie=fmask.png,format=gray[fmask];"
                 f"[blurred][fmask]alphamerge[fblurred];"
-                f"[base][fblurred]overlay={x}:{y}{enable_suffix},ass={ass_filename}[v]"
+                f"[base][fblurred]overlay={x}:{y}{enable_suffix}{ass_suffix}{out_pad}"
             )
         return (
             f"[0:v]split=2[base][tmp];"
             f"[tmp]crop={w}:{h}:{x}:{y},boxblur={blur_r}:2[blurred];"
-            f"[base][blurred]overlay={x}:{y}{enable_suffix},ass={ass_filename}[v]"
+            f"[base][blurred]overlay={x}:{y}{enable_suffix}{ass_suffix}{out_pad}"
         )
     if base_mode == "box":
-        return f"[0:v]drawbox=x={x}:y={y}:w={w}:h={h}:color=black@0.82:t=fill{enable_suffix},ass={ass_filename}[v]"
+        return f"[0:v]drawbox=x={x}:y={y}:w={w}:h={h}:color=black@0.82:t=fill{enable_suffix}{ass_suffix}{out_pad}"
     raise ValueError(f"Unknown mask mode: {mask_mode}")
 
 
@@ -147,6 +152,7 @@ def main() -> None:
     ap.add_argument("--clean-metadata", action="store_true", help="Strip upstream metadata tags before export")
     ap.add_argument("--meta-title", default="", help="Optional clean metadata title")
     ap.add_argument("--meta-author", default="", help="Optional clean metadata artist/channel")
+    add_video_polish_args(ap)
     args = ap.parse_args()
 
     video = Path(args.video).resolve()
@@ -161,7 +167,7 @@ def main() -> None:
     width, height, dur_s, has_audio = probe_video(video)
     if dur_s <= 0:
         dur_s = (entries[-1].end_ms / 1000.0) + 1.0
-    ass_text = build_ass(entries, width, height, args.font, args.font_size, args.margin_v)
+    main_fps = probe_fps(video)
     intro_path = resolve_bumper_path(args.intro, "intro")
     outro_path = resolve_bumper_path(args.outro, "outro")
     bgm_path = Path(args.bgm_file).resolve() if (args.bgm_file and Path(args.bgm_file).is_file()) else None
@@ -170,8 +176,7 @@ def main() -> None:
     tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        (tmp_dir / "sub.ass").write_text(ass_text, encoding="utf-8")
-        vf = build_video_filter(
+        mask_vf = build_video_filter(
             args.mask_mode,
             args.mask_box,
             width,
@@ -181,7 +186,29 @@ def main() -> None:
             mask_always=args.mask_always,
             feather_px=args.feather,
             mask_dir=tmp_dir,
+            apply_ass=False,
+            out_pad="[vmask]",
         )
+        vf, final_w, final_h = compose_video_polish_filter(
+            video,
+            width,
+            height,
+            dur_s,
+            mask_filter=mask_vf,
+            auto_crop=args.auto_crop,
+            crop_pct=args.crop_pct,
+            layout=args.layout,
+            color_preset=args.color_preset,
+            brightness=args.brightness,
+            contrast=args.contrast,
+            saturation=args.saturation,
+            sharpness=args.sharpness,
+            fade_sec=args.fade_sec,
+            ass_filename="sub.ass",
+        )
+        ass_text = build_ass(entries, final_w, final_h, args.font, args.font_size, args.margin_v)
+        (tmp_dir / "sub.ass").write_text(ass_text, encoding="utf-8")
+
         cmd_prefix = [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video)]
         next_idx = 1
         af = ""
@@ -200,26 +227,19 @@ def main() -> None:
 
         total_dur_s = dur_s
         if intro_path or outro_path:
-            if "[v]" not in vf:
-                vf = f"[0:v]{vf}[v]"
             main_a_pad = "[aout]" if af else ("[0:a]" if has_audio else None)
             extra_in, concat_fc, out_v, out_a, total_dur_s = append_intro_outro_filter(
-                "[v]", main_a_pad, width, height, probe_fps(video), dur_s, intro_path, outro_path, next_idx
+                "[v]", main_a_pad, final_w, final_h, main_fps, dur_s, intro_path, outro_path, next_idx
             )
             cmd_prefix += extra_in
             fc = ";".join(part for part in (vf, af, concat_fc) if part)
             cmd_prefix += ["-filter_complex", fc, "-map", out_v, "-map", out_a]
             tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
         elif af:
-            if "[v]" not in vf:
-                vf = f"[0:v]{vf}[v]"
             cmd_prefix += ["-filter_complex", f"{vf};{af}", "-map", "[v]", "-map", "[aout]"]
             tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
         else:
-            if "[v]" in vf:
-                cmd_prefix += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
-            else:
-                cmd_prefix += ["-vf", vf]
+            cmd_prefix += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
             tail = [*meta_args, "-c:a", "copy", "-movflags", "+faststart"]
 
         emit_progress(5, "Bắt đầu ghép phụ đề VietSub...")
@@ -235,6 +255,8 @@ def main() -> None:
                 crf=args.crf,
                 encoder=args.encoder,
                 tail_args=tail,
+                keyframe_sec=args.keyframe_sec,
+                fps=main_fps,
             )
             os.replace(str(tmp_out), str(out))
         finally:

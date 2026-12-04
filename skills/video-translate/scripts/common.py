@@ -299,10 +299,20 @@ def nvenc_available() -> bool:
         return False
 
 
-def video_encode_args(crf: int = 20, encoder: str = "auto") -> tuple[str, list[str]]:
+def video_encode_args(
+    crf: int = 20,
+    encoder: str = "auto",
+    keyframe_sec: float = 0.0,
+    fps: float = 30.0,
+) -> tuple[str, list[str]]:
     """Return `(encoder_name, ffmpeg_args)` for `h264_nvenc` or `libx264`."""
     choice = (encoder or "auto").strip().lower()
     use_nvenc = choice == "nvenc" or (choice == "auto" and nvenc_available())
+    gop_args: list[str] = []
+    if keyframe_sec and float(keyframe_sec) > 0:
+        gop = max(2, int(round(max(15.0, min(60.0, float(fps))) * float(keyframe_sec))))
+        gop_args = ["-g", str(gop), "-keyint_min", str(gop)]
+
     if use_nvenc:
         return "h264_nvenc", [
             "-c:v", "h264_nvenc",
@@ -310,12 +320,14 @@ def video_encode_args(crf: int = 20, encoder: str = "auto") -> tuple[str, list[s
             "-rc", "vbr",
             "-cq", str(crf),
             "-b:v", "0",
+            *gop_args,
             "-pix_fmt", "yuv420p",
         ]
     return "libx264", [
         "-c:v", "libx264",
         "-preset", "medium",
         "-crf", str(crf),
+        *gop_args,
         "-pix_fmt", "yuv420p",
     ]
 
@@ -331,9 +343,11 @@ def run_video_render_with_fallback(
     crf: int = 20,
     encoder: str = "auto",
     tail_args: list[str] | None = None,
+    keyframe_sec: float = 0.0,
+    fps: float = 30.0,
 ) -> str:
     """Run video render using NVENC when available, automatically falling back to libx264 on failure."""
-    enc_name, enc_args = video_encode_args(crf=crf, encoder=encoder)
+    enc_name, enc_args = video_encode_args(crf=crf, encoder=encoder, keyframe_sec=keyframe_sec, fps=fps)
     tail = list(tail_args or [])
     print(f"Video encoder selected: {enc_name}", flush=True)
     cmd = [*cmd_prefix, *enc_args, *tail, str(out_tmp)]
@@ -347,7 +361,7 @@ def run_video_render_with_fallback(
             out_tmp.unlink(missing_ok=True)
         print("h264_nvenc failed at runtime, falling back to libx264...", flush=True)
         emit_progress(pct_start, "NVENC không khả dụng, chuyển sang libx264...")
-        fb_name, fb_args = video_encode_args(crf=crf, encoder="libx264")
+        fb_name, fb_args = video_encode_args(crf=crf, encoder="libx264", keyframe_sec=keyframe_sec, fps=fps)
         fb_cmd = [*cmd_prefix, *fb_args, *tail, str(out_tmp)]
         run_ffmpeg_with_progress(fb_cmd, total_dur_s, cwd=cwd, pct_start=pct_start, pct_end=pct_end, label=label)
         return fb_name
@@ -687,6 +701,169 @@ def resolve_bumper_path(spec: str | None, kind: str) -> Path | None:
     if not p.is_file():
         raise FileNotFoundError(f"Không tìm thấy file {kind}: {val}")
     return p
+
+
+COLOR_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    "none": (0.0, 1.0, 1.0, 0.0),
+    "vivid": (0.03, 1.08, 1.15, 0.40),
+    "cinema": (-0.02, 1.12, 0.94, 0.30),
+    "crisp": (0.02, 1.05, 1.06, 0.65),
+    "warm": (0.02, 1.06, 1.10, 0.25),
+}
+
+
+def resolve_color_settings(
+    preset: str = "none",
+    brightness: float | None = None,
+    contrast: float | None = None,
+    saturation: float | None = None,
+    sharpness: float | None = None,
+) -> tuple[float, float, float, float]:
+    """Resolve color preset overridden by any explicit slider values."""
+    pb, pc, psat, psharp = COLOR_PRESETS.get((preset or "none").strip().lower(), (0.0, 1.0, 1.0, 0.0))
+    b = max(-0.5, min(0.5, float(pb if brightness is None else brightness)))
+    c = max(0.5, min(2.0, float(pc if contrast is None else contrast)))
+    sat = max(0.0, min(2.5, float(psat if saturation is None else saturation)))
+    sh = max(0.0, min(1.5, float(psharp if sharpness is None else sharpness)))
+    return b, c, sat, sh
+
+
+def detect_black_bars(video: Path, width: int, height: int, dur_s: float) -> tuple[int, int, int, int] | None:
+    """Sample frames with FFmpeg cropdetect to locate non-black active frame bounds."""
+    ff = ffmpeg_exe()
+    samples = [max(0.0, dur_s * frac) for frac in (0.18, 0.50, 0.80)] if dur_s > 2.5 else [0.0]
+    found: list[tuple[int, int, int, int]] = []
+    for t in samples:
+        proc = subprocess.run(
+            [ff, "-hide_banner", "-ss", f"{t:.2f}", "-i", str(video), "-t", "0.8", "-vf", "cropdetect=24:2:0", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        for m in re.finditer(r"crop=(\d+):(\d+):(\d+):(\d+)", proc.stderr or ""):
+            cw, ch, cx, cy = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if cw >= width * 0.45 and ch >= height * 0.45 and cw <= width and ch <= height:
+                found.append((cw, ch, cx, cy))
+    if not found:
+        return None
+    x0 = min(cx for _, _, cx, _ in found)
+    y0 = min(cy for _, _, _, cy in found)
+    x1 = max(cx + cw for cw, _, cx, _ in found)
+    y1 = max(cy + ch for _, ch, _, cy in found)
+    cw = max(16, (x1 - x0) & ~1)
+    ch = max(16, (y1 - y0) & ~1)
+    cw = min(cw, width - x0) & ~1
+    ch = min(ch, height - y0) & ~1
+    if width - cw < 12 and height - ch < 12:
+        return None
+    return cw, ch, x0, y0
+
+
+def compose_video_polish_filter(
+    video: Path,
+    width: int,
+    height: int,
+    dur_s: float,
+    mask_filter: str = "",
+    auto_crop: bool = False,
+    crop_pct: float = 0.0,
+    layout: str = "keep",
+    color_preset: str = "none",
+    brightness: float | None = None,
+    contrast: float | None = None,
+    saturation: float | None = None,
+    sharpness: float | None = None,
+    fade_sec: float = 0.0,
+    ass_filename: str | None = None,
+) -> tuple[str, int, int]:
+    """Chain mask -> crop -> color/sharpness -> layout(9:16) -> fade -> ASS subtitles.
+
+    Returns `(filter_graph, final_width, final_height)`. Note `filter_graph` ends with `[v]`
+    unless no video ops and no subtitles are requested (when `filter_graph` is empty).
+    """
+    parts: list[str] = []
+    cur_pad = "[0:v]"
+    cur_w, cur_h = width, height
+
+    if mask_filter:
+        parts.append(mask_filter)
+        cur_pad = "[vmask]"
+
+    # 1. Crop (auto black bars + optional edge trim %)
+    cx, cy, cw, ch = 0, 0, cur_w, cur_h
+    if auto_crop:
+        bar_box = detect_black_bars(video, cur_w, cur_h, dur_s)
+        if bar_box:
+            cw, ch, cx, cy = bar_box
+    pct = max(0.0, min(15.0, float(crop_pct or 0.0)))
+    if pct > 0.0:
+        dx = int(round(cw * (pct / 100.0)))
+        dy = int(round(ch * (pct / 100.0)))
+        cx += dx
+        cy += dy
+        cw = max(16, (cw - 2 * dx) & ~1)
+        ch = max(16, (ch - 2 * dy) & ~1)
+    if (cx, cy, cw, ch) != (0, 0, cur_w, cur_h):
+        parts.append(f"{cur_pad}crop={cw}:{ch}:{cx}:{cy}[vcrop]")
+        cur_pad = "[vcrop]"
+        cur_w, cur_h = cw, ch
+
+    # 2. Color grading & sharpening
+    b, c, sat, sh = resolve_color_settings(color_preset, brightness, contrast, saturation, sharpness)
+    color_ops: list[str] = []
+    if abs(b) > 1e-3 or abs(c - 1.0) > 1e-3 or abs(sat - 1.0) > 1e-3:
+        color_ops.append(f"eq=brightness={b:.3f}:contrast={c:.3f}:saturation={sat:.3f}")
+    if sh > 1e-3:
+        color_ops.append(f"unsharp=5:5:{sh:.2f}:5:5:0.0")
+    if color_ops:
+        parts.append(f"{cur_pad}{','.join(color_ops)}[vcol]")
+        cur_pad = "[vcol]"
+
+    # 3. Framing / Layout (optional 9:16 vertical TikTok/Shorts canvas)
+    lay = (layout or "keep").strip().lower()
+    if lay in ("9x16", "9:16", "vertical"):
+        tw, th = 1080, 1920
+        parts.append(
+            f"{cur_pad}split=2[lbg][lfg];"
+            f"[lbg]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=24:2,eq=brightness=-0.10[lbg2];"
+            f"[lfg]scale={tw}:{th}:force_original_aspect_ratio=decrease,crop=trunc(iw/2)*2:trunc(ih/2)*2[lfg2];"
+            f"[lbg2][lfg2]overlay=(W-w)/2:(H-h)/2[vlay]"
+        )
+        cur_pad = "[vlay]"
+        cur_w, cur_h = tw, th
+
+    # 4. Fade-in / fade-out + ASS subtitles burned last at final canvas size
+    tail_ops: list[str] = []
+    fsec = max(0.0, min(2.0, float(fade_sec or 0.0)))
+    if fsec > 0.05 and dur_s > fsec * 2.2:
+        tail_ops.append(f"fade=t=in:st=0:d={fsec:.2f}")
+        tail_ops.append(f"fade=t=out:st={dur_s - fsec:.2f}:d={fsec:.2f}")
+    if ass_filename:
+        tail_ops.append(f"ass={ass_filename}")
+    if tail_ops:
+        parts.append(f"{cur_pad}{','.join(tail_ops)}[v]")
+        cur_pad = "[v]"
+    elif parts:
+        parts[-1] = re.sub(r"\[[^\]]+\]$", "[v]", parts[-1])
+        cur_pad = "[v]"
+
+    return ";".join(parts), cur_w, cur_h
+
+
+def add_video_polish_args(ap) -> None:
+    """Register shared color, crop, framing layout, fade, and keyframe CLI flags."""
+    ap.add_argument("--color-preset", default="none", choices=list(COLOR_PRESETS.keys()), help="Color grading preset")
+    ap.add_argument("--brightness", type=float, default=None, help="Brightness override (-0.5..0.5)")
+    ap.add_argument("--contrast", type=float, default=None, help="Contrast override (0.5..2.0)")
+    ap.add_argument("--saturation", type=float, default=None, help="Saturation override (0.0..2.5)")
+    ap.add_argument("--sharpness", type=float, default=None, help="Unsharp strength (0.0..1.5)")
+    ap.add_argument("--auto-crop", action="store_true", help="Auto-crop black letterbox/pillarbox bars")
+    ap.add_argument("--crop-pct", type=float, default=0.0, help="Trim edge percentage per side (0..15)")
+    ap.add_argument("--layout", default="keep", choices=["keep", "9x16"], help="Output frame layout")
+    ap.add_argument("--fade-sec", type=float, default=0.0, help="Video fade-in/out duration (seconds)")
+    ap.add_argument("--keyframe-sec", type=float, default=0.0, help="Force GOP keyframe interval in seconds (e.g. 2.0)")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     w, h = 1280, 720
@@ -785,3 +962,166 @@ def resolve_bumper_path(spec: str | None, kind: str) -> Path | None:
     if not p.is_file():
         raise FileNotFoundError(f"Không tìm thấy file {kind}: {val}")
     return p
+
+
+COLOR_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    "none": (0.0, 1.0, 1.0, 0.0),
+    "vivid": (0.03, 1.08, 1.15, 0.40),
+    "cinema": (-0.02, 1.12, 0.94, 0.30),
+    "crisp": (0.02, 1.05, 1.06, 0.65),
+    "warm": (0.02, 1.06, 1.10, 0.25),
+}
+
+
+def resolve_color_settings(
+    preset: str = "none",
+    brightness: float | None = None,
+    contrast: float | None = None,
+    saturation: float | None = None,
+    sharpness: float | None = None,
+) -> tuple[float, float, float, float]:
+    """Resolve color preset overridden by any explicit slider values."""
+    pb, pc, psat, psharp = COLOR_PRESETS.get((preset or "none").strip().lower(), (0.0, 1.0, 1.0, 0.0))
+    b = max(-0.5, min(0.5, float(pb if brightness is None else brightness)))
+    c = max(0.5, min(2.0, float(pc if contrast is None else contrast)))
+    sat = max(0.0, min(2.5, float(psat if saturation is None else saturation)))
+    sh = max(0.0, min(1.5, float(psharp if sharpness is None else sharpness)))
+    return b, c, sat, sh
+
+
+def detect_black_bars(video: Path, width: int, height: int, dur_s: float) -> tuple[int, int, int, int] | None:
+    """Sample frames with FFmpeg cropdetect to locate non-black active frame bounds."""
+    ff = ffmpeg_exe()
+    samples = [max(0.0, dur_s * frac) for frac in (0.18, 0.50, 0.80)] if dur_s > 2.5 else [0.0]
+    found: list[tuple[int, int, int, int]] = []
+    for t in samples:
+        proc = subprocess.run(
+            [ff, "-hide_banner", "-ss", f"{t:.2f}", "-i", str(video), "-t", "0.8", "-vf", "cropdetect=24:2:0", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        for m in re.finditer(r"crop=(\d+):(\d+):(\d+):(\d+)", proc.stderr or ""):
+            cw, ch, cx, cy = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if cw >= width * 0.45 and ch >= height * 0.45 and cw <= width and ch <= height:
+                found.append((cw, ch, cx, cy))
+    if not found:
+        return None
+    x0 = min(cx for _, _, cx, _ in found)
+    y0 = min(cy for _, _, _, cy in found)
+    x1 = max(cx + cw for cw, _, cx, _ in found)
+    y1 = max(cy + ch for _, ch, _, cy in found)
+    cw = max(16, (x1 - x0) & ~1)
+    ch = max(16, (y1 - y0) & ~1)
+    cw = min(cw, width - x0) & ~1
+    ch = min(ch, height - y0) & ~1
+    if width - cw < 12 and height - ch < 12:
+        return None
+    return cw, ch, x0, y0
+
+
+def compose_video_polish_filter(
+    video: Path,
+    width: int,
+    height: int,
+    dur_s: float,
+    mask_filter: str = "",
+    auto_crop: bool = False,
+    crop_pct: float = 0.0,
+    layout: str = "keep",
+    color_preset: str = "none",
+    brightness: float | None = None,
+    contrast: float | None = None,
+    saturation: float | None = None,
+    sharpness: float | None = None,
+    fade_sec: float = 0.0,
+    ass_filename: str | None = None,
+) -> tuple[str, int, int]:
+    """Chain mask -> crop -> color/sharpness -> layout(9:16) -> fade -> ASS subtitles.
+
+    Returns `(filter_graph, final_width, final_height)`. Note `filter_graph` ends with `[v]`
+    unless no video ops and no subtitles are requested (when `filter_graph` is empty).
+    """
+    parts: list[str] = []
+    cur_pad = "[0:v]"
+    cur_w, cur_h = width, height
+
+    if mask_filter:
+        parts.append(mask_filter)
+        cur_pad = "[vmask]"
+
+    # 1. Crop (auto black bars + optional edge trim %)
+    cx, cy, cw, ch = 0, 0, cur_w, cur_h
+    if auto_crop:
+        bar_box = detect_black_bars(video, cur_w, cur_h, dur_s)
+        if bar_box:
+            cw, ch, cx, cy = bar_box
+    pct = max(0.0, min(15.0, float(crop_pct or 0.0)))
+    if pct > 0.0:
+        dx = int(round(cw * (pct / 100.0)))
+        dy = int(round(ch * (pct / 100.0)))
+        cx += dx
+        cy += dy
+        cw = max(16, (cw - 2 * dx) & ~1)
+        ch = max(16, (ch - 2 * dy) & ~1)
+    if (cx, cy, cw, ch) != (0, 0, cur_w, cur_h):
+        parts.append(f"{cur_pad}crop={cw}:{ch}:{cx}:{cy}[vcrop]")
+        cur_pad = "[vcrop]"
+        cur_w, cur_h = cw, ch
+
+    # 2. Color grading & sharpening
+    b, c, sat, sh = resolve_color_settings(color_preset, brightness, contrast, saturation, sharpness)
+    color_ops: list[str] = []
+    if abs(b) > 1e-3 or abs(c - 1.0) > 1e-3 or abs(sat - 1.0) > 1e-3:
+        color_ops.append(f"eq=brightness={b:.3f}:contrast={c:.3f}:saturation={sat:.3f}")
+    if sh > 1e-3:
+        color_ops.append(f"unsharp=5:5:{sh:.2f}:5:5:0.0")
+    if color_ops:
+        parts.append(f"{cur_pad}{','.join(color_ops)}[vcol]")
+        cur_pad = "[vcol]"
+
+    # 3. Framing / Layout (optional 9:16 vertical TikTok/Shorts canvas)
+    lay = (layout or "keep").strip().lower()
+    if lay in ("9x16", "9:16", "vertical"):
+        tw, th = 1080, 1920
+        parts.append(
+            f"{cur_pad}split=2[lbg][lfg];"
+            f"[lbg]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=24:2,eq=brightness=-0.10[lbg2];"
+            f"[lfg]scale={tw}:{th}:force_original_aspect_ratio=decrease,crop=trunc(iw/2)*2:trunc(ih/2)*2[lfg2];"
+            f"[lbg2][lfg2]overlay=(W-w)/2:(H-h)/2[vlay]"
+        )
+        cur_pad = "[vlay]"
+        cur_w, cur_h = tw, th
+
+    # 4. Fade-in / fade-out + ASS subtitles burned last at final canvas size
+    tail_ops: list[str] = []
+    fsec = max(0.0, min(2.0, float(fade_sec or 0.0)))
+    if fsec > 0.05 and dur_s > fsec * 2.2:
+        tail_ops.append(f"fade=t=in:st=0:d={fsec:.2f}")
+        tail_ops.append(f"fade=t=out:st={dur_s - fsec:.2f}:d={fsec:.2f}")
+    if ass_filename:
+        tail_ops.append(f"ass={ass_filename}")
+    if tail_ops:
+        parts.append(f"{cur_pad}{','.join(tail_ops)}[v]")
+        cur_pad = "[v]"
+    elif parts:
+        parts[-1] = re.sub(r"\[[^\]]+\]$", "[v]", parts[-1])
+        cur_pad = "[v]"
+
+    return ";".join(parts), cur_w, cur_h
+
+
+def add_video_polish_args(ap) -> None:
+    """Register shared color, crop, framing layout, fade, and keyframe CLI flags."""
+    ap.add_argument("--color-preset", default="none", choices=list(COLOR_PRESETS.keys()), help="Color grading preset")
+    ap.add_argument("--brightness", type=float, default=None, help="Brightness override (-0.5..0.5)")
+    ap.add_argument("--contrast", type=float, default=None, help="Contrast override (0.5..2.0)")
+    ap.add_argument("--saturation", type=float, default=None, help="Saturation override (0.0..2.5)")
+    ap.add_argument("--sharpness", type=float, default=None, help="Unsharp strength (0.0..1.5)")
+    ap.add_argument("--auto-crop", action="store_true", help="Auto-crop black letterbox/pillarbox bars")
+    ap.add_argument("--crop-pct", type=float, default=0.0, help="Trim edge percentage per side (0..15)")
+    ap.add_argument("--layout", default="keep", choices=["keep", "9x16"], help="Output frame layout")
+    ap.add_argument("--fade-sec", type=float, default=0.0, help="Video fade-in/out duration (seconds)")
+    ap.add_argument("--keyframe-sec", type=float, default=0.0, help="Force GOP keyframe interval in seconds (e.g. 2.0)")
