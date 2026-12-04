@@ -229,6 +229,31 @@ def check_gemini_keys(keys: list[str], model: str = "gemini-3.5-flash-lite", tim
     return False, f"Tất cả {len(keys)} key đều lỗi — {errors[0]}", []
 
 
+def _clean_mapped_text(val: object) -> str:
+    """Convert a JSON translation value into a clean string without turning None into 'None'."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    return str(val).strip()
+
+
+def _extract_gemini_text(data: dict) -> str:
+    """Extract non-thought text parts from a Gemini response, raising a clear error if blocked/empty."""
+    cands = data.get("candidates") or []
+    if not cands:
+        block = (data.get("promptFeedback") or {}).get("blockReason")
+        raise RuntimeError(f"Gemini không trả về candidates (blockReason={block or 'unknown'})")
+    cand = cands[0] or {}
+    parts = (cand.get("content") or {}).get("parts") or []
+    texts = [p["text"] for p in parts if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)]
+    joined = "\n".join(t for t in texts if t).strip()
+    if not joined:
+        finish = cand.get("finishReason") or "unknown"
+        raise RuntimeError(f"Gemini trả về nội dung rỗng (finishReason={finish})")
+    return joined
+
+
 def _extract_json_mapping(raw: str) -> dict:
     txt = raw.strip()
     if txt.startswith("```"):
@@ -380,7 +405,7 @@ def translate_gemini(
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+        return _extract_gemini_text(data)
 
     base_instruction = build_translation_instructions(genre, custom_prompt)
     dead_keys: set[str] = set()
@@ -414,6 +439,7 @@ def translate_gemini(
                 key_label = f"Key #{(key_idx % len(keys)) + 1} ({mask_key(cur_key)})"
                 try:
                     raw_resp = call_gemini(active_model, cur_key, req_body)
+                    key_idx = (key_idx + 1) % len(keys)
                     succeeded = True
                     break
                 except urllib.error.HTTPError as exc:
@@ -535,7 +561,7 @@ def translate_gemini(
         missing = [
             (offset, e)
             for offset, e in enumerate(chunk_entries)
-            if str(e.index) not in mapping or not str(mapping.get(str(e.index), "")).strip()
+            if str(e.index) not in mapping or not _clean_mapped_text(mapping.get(str(e.index)))
         ]
         if missing and len(missing) > max(3, len(chunk_entries) // 5) and len(chunk_entries) > 20:
             print(f"Chunk missed {len(missing)}/{len(chunk_entries)} keys; splitting in half...", flush=True)
@@ -568,7 +594,7 @@ def translate_gemini(
 
         chunk_out: list[SrtEntry] = []
         for e in chunk_entries:
-            vi = str(mapping.get(str(e.index), "")).strip() or e.text
+            vi = _clean_mapped_text(mapping.get(str(e.index))) or e.text
             chunk_out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi))
         return chunk_out
 
@@ -631,7 +657,7 @@ def translate_gemini(
                         temperature=0.2,
                     )
                     for idx in batch_idxs:
-                        cand = str(rw_map.get(str(out[idx].index), "")).strip()
+                        cand = _clean_mapped_text(rw_map.get(str(out[idx].index)))
                         if cand and count_vi_words(cand) < count_vi_words(out[idx].text):
                             out[idx] = SrtEntry(out[idx].index, out[idx].start_ms, out[idx].end_ms, cand)
                             rewritten_count += 1
@@ -679,7 +705,7 @@ def translate_llm(
         mapping = _extract_json_mapping(raw)
         chunk_out: list[SrtEntry] = []
         for e in chunk:
-            vi = str(mapping.get(str(e.index), "")).strip() or e.text
+            vi = _clean_mapped_text(mapping.get(str(e.index))) or e.text
             chunk_out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi))
         out.extend(chunk_out)
         prev_ctx = [{"src": c.text, "vi": v.text} for c, v in zip(chunk[-10:], chunk_out[-10:])]
