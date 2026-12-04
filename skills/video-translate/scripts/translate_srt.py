@@ -238,6 +238,103 @@ def _clean_mapped_text(val: object) -> str:
     return str(val).strip()
 
 
+_ROLE_PREFIX_RE = re.compile(r"^\s*\[(M|F|Nam|Nữ)\]\s*", flags=re.IGNORECASE)
+
+
+def _normalize_role(raw_role: object) -> str:
+    r = str(raw_role or "").strip().lower()
+    if r in ("m", "male", "nam", "man", "boy"):
+        return "M"
+    if r in ("f", "female", "nu", "nữ", "woman", "girl"):
+        return "F"
+    return ""
+
+
+def _split_role_and_text(raw_val: object) -> tuple[str, str]:
+    """Parse `{text, role}` dict, `[M]/[F] text` prefix, or plain string cleanly."""
+    if isinstance(raw_val, dict):
+        role = _normalize_role(raw_val.get("role") or raw_val.get("gender") or raw_val.get("speaker"))
+        txt = _clean_mapped_text(raw_val.get("text") or raw_val.get("vi") or "")
+        m = _ROLE_PREFIX_RE.match(txt)
+        if m:
+            if not role:
+                role = _normalize_role(m.group(1))
+            txt = txt[m.end() :].strip()
+        return role, txt
+    txt = _clean_mapped_text(raw_val)
+    m = _ROLE_PREFIX_RE.match(txt)
+    if m:
+        return _normalize_role(m.group(1)), txt[m.end() :].strip()
+    return "", txt
+
+
+def gemini_call_with_pool(
+    keys: list[str],
+    initial_model: str,
+    call_fn,
+    fallback_model: str | None = "gemini-3.5-flash-lite",
+    max_rounds: int = 3,
+    start_idx: int = 0,
+    on_wait_cb=None,
+) -> tuple[object, int, str]:
+    """Execute a Gemini API call across key pool with dead-key pruning, 404/free-tier fallback, and key rotation."""
+    if not keys:
+        raise RuntimeError("Chưa có GEMINI_API_KEY! Hãy nhập API Key hoặc nạp file .env.")
+    dead_keys: set[str] = set()
+    key_idx = start_idx % len(keys)
+    active_model = initial_model
+    last_err = ""
+
+    for round_no in range(max_rounds):
+        live_keys = [k for k in keys if k not in dead_keys]
+        if not live_keys:
+            break
+        for _ in range(len(live_keys)):
+            while keys[key_idx % len(keys)] in dead_keys:
+                key_idx = (key_idx + 1) % len(keys)
+            cur_key = keys[key_idx % len(keys)]
+            key_label = f"Key #{(key_idx % len(keys)) + 1} ({mask_key(cur_key)})"
+            try:
+                res = call_fn(active_model, cur_key)
+                key_idx = (key_idx + 1) % len(keys)
+                return res, key_idx, active_model
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                is_free_zero = exc.code == 429 and ("limit: 0" in err_body.lower() or "limit:0" in err_body.lower())
+                if fallback_model and (exc.code == 404 or is_free_zero) and active_model != fallback_model:
+                    reason = "404 không khả dụng" if exc.code == 404 else "gói Free bị limit: 0 (yêu cầu trả phí)"
+                    print(f"Model '{active_model}' {reason}, tự chuyển sang '{fallback_model}'...", flush=True)
+                    active_model = fallback_model
+                    try:
+                        res = call_fn(active_model, cur_key)
+                        key_idx = (key_idx + 1) % len(keys)
+                        return res, key_idx, active_model
+                    except urllib.error.HTTPError as exc2:
+                        exc = exc2
+                        err_body = exc2.read().decode("utf-8", errors="replace")
+                last_err = f"{key_label} HTTP {exc.code}: {err_body[:240]}"
+                if exc.code in (400, 401, 403):
+                    print(f"{key_label} không hợp lệ/bị khóa (HTTP {exc.code}) -> bỏ qua key này.", flush=True)
+                    dead_keys.add(cur_key)
+                else:
+                    print(f"{key_label} bị nghẽn/lỗi (HTTP {exc.code}) -> xoay sang key tiếp theo...", flush=True)
+                key_idx = (key_idx + 1) % len(keys)
+            except Exception as exc:
+                last_err = f"{key_label}: {exc}"
+                print(f"{key_label} lỗi kết nối ({exc}) -> xoay sang key tiếp theo...", flush=True)
+                key_idx = (key_idx + 1) % len(keys)
+
+        if round_no + 1 < max_rounds and any(k not in dead_keys for k in keys):
+            if fallback_model and round_no + 1 == max_rounds - 1 and active_model != fallback_model:
+                print(f"Model '{active_model}' quá tải/hết quota trên toàn bộ key -> chuyển sang '{fallback_model}'...", flush=True)
+                active_model = fallback_model
+            if on_wait_cb:
+                on_wait_cb()
+            time.sleep(3.0)
+
+    raise RuntimeError(f"Tất cả Gemini API key đều thất bại/nghẽn. Chi tiết cuối: {last_err}")
+
+
 def _extract_gemini_text(data: dict) -> str:
     """Extract non-thought text parts from a Gemini response, raising a clear error if blocked/empty."""
     cands = data.get("candidates") or []
@@ -343,7 +440,11 @@ def max_vi_words_for_slot(slot_ms: float, max_speed_ratio: float = 1.25, base_ra
     return max(2, int(math.floor(budget_s * 3.8 * rate_scale * max_speed_ratio)))
 
 
-def build_translation_instructions(genre: str, custom_prompt: str | None = None) -> str:
+def build_translation_instructions(
+    genre: str,
+    custom_prompt: str | None = None,
+    detect_roles: bool = False,
+) -> str:
     g = (genre or "").strip()
     is_auto = not g or g.lower() == "auto"
     lines = [
@@ -364,8 +465,15 @@ def build_translation_instructions(genre: str, custom_prompt: str | None = None)
         "2. Tuyệt đối KHÔNG dịch word-by-word máy móc. Chuyển ngữ tự nhiên, đúng nghĩa tiếng lóng/thành ngữ (vd: '戴帽子/戴绿帽' = 'cắm sừng', '男闺蜜' = 'bạn thân khác giới', '废物' = 'đồ vô dụng').",
         "3. Nếu một câu bị Whisper ngắt qua 2 dòng liên tiếp, hãy dựa vào mạch câu liền kề để dịch trọn nghĩa đúng ngữ pháp tiếng Việt rồi phân bổ hợp lý theo từng key.",
         "4. Độ dài câu dịch phải GỌN, tự nhiên theo khẩu ngữ và khớp với thời lượng `sec` (khoảng 3-4 âm tiết/giây) để đọc thuyết minh/lồng tiếng không bị quá nhanh.",
-        "5. Trả về DUY NHẤT một JSON object map chính xác key số thứ tự sang chuỗi tiếng Việt.",
     ])
+    if detect_roles:
+        lines.append(
+            "5. Trả về DUY NHẤT JSON object map từng key số thứ tự sang object "
+            '{"text": "câu tiếng Việt sạch KHÔNG kèm nhãn", "role": "M" hoặc "F"} '
+            "(M = giọng nam/kể chuyện nam, F = giọng nữ/kể chuyện nữ suy từ ngữ cảnh hội thoại)."
+        )
+    else:
+        lines.append("5. Trả về DUY NHẤT một JSON object map chính xác key số thứ tự sang chuỗi tiếng Việt.")
     return "\n".join(lines)
 
 
@@ -380,6 +488,8 @@ def translate_gemini(
     duration_rewrite: bool = True,
     max_speed_ratio: float = 1.25,
     base_rate_pct: int = 5,
+    detect_roles: bool = False,
+    roles_out: dict[str, str] | None = None,
 ) -> list[SrtEntry]:
     keys = collect_gemini_keys(api_key, env_file)
     if not keys:
@@ -407,8 +517,7 @@ def translate_gemini(
             data = json.loads(resp.read().decode("utf-8"))
         return _extract_gemini_text(data)
 
-    base_instruction = build_translation_instructions(genre, custom_prompt)
-    dead_keys: set[str] = set()
+    base_instruction = build_translation_instructions(genre, custom_prompt, detect_roles=detect_roles)
     key_idx = 0
     active_model = chosen_model
 
@@ -423,65 +532,20 @@ def translate_gemini(
             },
         }).encode("utf-8")
 
-        raw_resp = ""
-        last_err = ""
-        max_rounds = 3
-        succeeded = False
+        try:
+            raw_resp, key_idx, active_model = gemini_call_with_pool(
+                keys,
+                active_model,
+                lambda m, k: call_gemini(m, k, req_body),
+                fallback_model=fallback_model,
+                max_rounds=3,
+                start_idx=key_idx,
+                on_wait_cb=lambda: emit_progress(pct, "Các key tạm nghẽn, đang chờ 3s rồi thử lại..."),
+            )
+        except RuntimeError as exc:
+            sys.exit(str(exc))
 
-        for round_no in range(max_rounds):
-            live_keys = [k for k in keys if k not in dead_keys]
-            if not live_keys:
-                break
-            for _ in range(len(live_keys)):
-                while keys[key_idx % len(keys)] in dead_keys:
-                    key_idx = (key_idx + 1) % len(keys)
-                cur_key = keys[key_idx % len(keys)]
-                key_label = f"Key #{(key_idx % len(keys)) + 1} ({mask_key(cur_key)})"
-                try:
-                    raw_resp = call_gemini(active_model, cur_key, req_body)
-                    key_idx = (key_idx + 1) % len(keys)
-                    succeeded = True
-                    break
-                except urllib.error.HTTPError as exc:
-                    err_body = exc.read().decode("utf-8", errors="replace")
-                    is_free_zero = exc.code == 429 and ("limit: 0" in err_body.lower() or "limit:0" in err_body.lower())
-                    if (exc.code == 404 or is_free_zero) and active_model != fallback_model:
-                        reason = "404 không khả dụng" if exc.code == 404 else "gói Free bị limit: 0 (yêu cầu trả phí)"
-                        print(f"Model '{active_model}' {reason}, tự chuyển sang '{fallback_model}'...", flush=True)
-                        active_model = fallback_model
-                        try:
-                            raw_resp = call_gemini(active_model, cur_key, req_body)
-                            succeeded = True
-                            break
-                        except urllib.error.HTTPError as exc2:
-                            exc = exc2
-                            err_body = exc2.read().decode("utf-8", errors="replace")
-                    last_err = f"{key_label} HTTP {exc.code}: {err_body[:240]}"
-                    if exc.code in (400, 401, 403):
-                        print(f"{key_label} không hợp lệ/bị khóa (HTTP {exc.code}) -> bỏ qua key này.", flush=True)
-                        dead_keys.add(cur_key)
-                    else:
-                        print(f"{key_label} bị nghẽn/lỗi (HTTP {exc.code}) -> xoay sang key tiếp theo...", flush=True)
-                    key_idx = (key_idx + 1) % len(keys)
-                except Exception as exc:
-                    last_err = f"{key_label}: {exc}"
-                    print(f"{key_label} lỗi kết nối ({exc}) -> xoay sang key tiếp theo...", flush=True)
-                    key_idx = (key_idx + 1) % len(keys)
-
-            if succeeded:
-                break
-            if round_no + 1 < max_rounds and any(k not in dead_keys for k in keys):
-                # Keep the same model across rounds first so tone doesn't shift mid-video on transient 429s
-                if round_no + 1 == max_rounds - 1 and active_model != fallback_model:
-                    print(f"Model '{active_model}' quá tải/hết quota trên toàn bộ key -> chuyển sang '{fallback_model}'...", flush=True)
-                    active_model = fallback_model
-                emit_progress(pct, "Các key tạm nghẽn, đang chờ 3s rồi thử lại...")
-                time.sleep(3.0)
-
-        if not succeeded:
-            sys.exit(f"Tất cả Gemini API key đều thất bại/nghẽn. Chi tiết cuối: {last_err}")
-
-        return _extract_json_mapping(raw_resp)
+        return _extract_json_mapping(str(raw_resp))
 
     # When splitting into multiple batches, extract a Global Translation Bible first so pronouns/terms stay locked
     bible_block = ""
@@ -561,7 +625,7 @@ def translate_gemini(
         missing = [
             (offset, e)
             for offset, e in enumerate(chunk_entries)
-            if str(e.index) not in mapping or not _clean_mapped_text(mapping.get(str(e.index)))
+            if str(e.index) not in mapping or not _split_role_and_text(mapping.get(str(e.index)))[1]
         ]
         if missing and len(missing) > max(3, len(chunk_entries) // 5) and len(chunk_entries) > 20:
             print(f"Chunk missed {len(missing)}/{len(chunk_entries)} keys; splitting in half...", flush=True)
@@ -594,8 +658,10 @@ def translate_gemini(
 
         chunk_out: list[SrtEntry] = []
         for e in chunk_entries:
-            vi = _clean_mapped_text(mapping.get(str(e.index))) or e.text
-            chunk_out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi))
+            role, vi = _split_role_and_text(mapping.get(str(e.index)))
+            if roles_out is not None and role:
+                roles_out[str(e.index)] = role
+            chunk_out.append(SrtEntry(e.index, e.start_ms, e.end_ms, vi or e.text))
         return chunk_out
 
     out: list[SrtEntry] = []
@@ -668,6 +734,63 @@ def translate_gemini(
     return out
 
 
+def generate_post_info(
+    entries: list[SrtEntry],
+    model: str = "gemini-3.5-flash-lite",
+    api_key: str | None = None,
+    env_file: str | None = None,
+    custom_prompt: str | None = None,
+) -> dict:
+    """Generate 3 viral Vietnamese titles, a concise description, and hashtags from SRT content."""
+    keys = collect_gemini_keys(api_key, env_file)
+    if not keys:
+        raise RuntimeError("Chưa có GEMINI_API_KEY để tạo Title/Mô tả/Hashtag.")
+
+    outline = build_script_outline(entries, max_lines=160)
+    sys_inst = (
+        "Bạn là biên tập viên nội dung mạng xã hội (YouTube, TikTok, Facebook Reels). "
+        "Dựa trên nội dung phụ đề dưới đây, hãy viết bộ thông tin đăng bài hấp dẫn bằng tiếng Việt.\n"
+        "Trả về DUY NHẤT JSON object với đúng 3 key:\n"
+        '- "titles": mảng gồm đúng 3 gợi ý tiêu đề ngắn gọn, tò mò, không giật tít sai nội dung\n'
+        '- "description": đoạn mô tả tóm tắt 2-4 câu tự nhiên\n'
+        '- "hashtags": chuỗi 5-8 hashtag tiếng Việt/tiếng Anh phù hợp chủ đề (cách nhau dấu cách)'
+    )
+    if custom_prompt and custom_prompt.strip():
+        sys_inst += f"\nBối cảnh / phong cách kênh: {custom_prompt.strip()}"
+
+    req_body = json.dumps({
+        "systemInstruction": {"parts": [{"text": sys_inst}]},
+        "contents": [{"role": "user", "parts": [{"text": "Nội dung video:\n" + outline}]}],
+        "generationConfig": {"temperature": 0.5, "responseMimeType": "application/json"},
+    }).encode("utf-8")
+
+    def _call(m: str, k: str) -> str:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(m)}:generateContent?key={urllib.parse.quote(k)}"
+        req = urllib.request.Request(url, data=req_body, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return _extract_gemini_text(json.loads(resp.read().decode("utf-8")))
+
+    raw, _, _ = gemini_call_with_pool(keys, (model or "gemini-3.5-flash-lite").strip(), _call, fallback_model="gemini-3.5-flash-lite")
+    obj = _extract_json_mapping(str(raw))
+    titles = [str(t).strip() for t in (obj.get("titles") or []) if str(t).strip()][:5]
+    desc = _clean_mapped_text(obj.get("description"))
+    tags_raw = obj.get("hashtags")
+    if isinstance(tags_raw, list):
+        hashtags = " ".join(str(x).strip() for x in tags_raw if str(x).strip())
+    else:
+        hashtags = _clean_mapped_text(tags_raw)
+    return {"titles": titles, "description": desc, "hashtags": hashtags}
+
+
+def format_post_info_txt(info: dict) -> str:
+    """Render structured post_info dict as ready-to-copy Vietnamese text."""
+    lines = ["=== GỢI Ý TIÊU ĐỀ ==="]
+    for i, t in enumerate(info.get("titles") or [], start=1):
+        lines.append(f"{i}. {t}")
+    lines.extend(["", "=== MÔ TẢ ===", info.get("description") or "", "", "=== HASHTAGS ===", info.get("hashtags") or ""])
+    return "\n".join(lines).strip() + "\n"
+
+
 def translate_llm(
     entries: list[SrtEntry],
     backend: str,
@@ -729,6 +852,9 @@ def main() -> None:
     ap.add_argument("--no-duration-rewrite", action="store_true", help="Disable post-translation shortening for cues exceeding speaking budget")
     ap.add_argument("--max-speed-ratio", type=float, default=1.25, help="Target max TTS speed ratio before triggering duration rewrite")
     ap.add_argument("--base-rate-pct", type=int, default=5, help="Expected TTS base rate percent (e.g. 5 for +5%%)")
+    ap.add_argument("--detect-roles", action="store_true", help="Detect speaker gender (M/F) per cue into <output>.roles.json")
+    ap.add_argument("--post-info", action="store_true", help="Also generate post_info.txt (titles, description, hashtags)")
+    ap.add_argument("--post-info-only", action="store_true", help="Only generate post_info.txt from input SRT and exit")
     ap.add_argument("--check-only", action="store_true", help="Only verify Gemini API key(s) and exit")
     args = ap.parse_args()
 
@@ -747,6 +873,17 @@ def main() -> None:
     if not entries:
         sys.exit(f"No subtitle entries found in {src_path}")
 
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.post_info_only:
+        info = generate_post_info(entries, args.model, args.api_key, args.env_file, args.custom_prompt)
+        (out.parent / "post_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out.parent / "post_info.txt").write_text(format_post_info_txt(info), encoding="utf-8")
+        print(f"Generated post_info.txt -> {out.parent / 'post_info.txt'}")
+        return
+
+    roles_map: dict[str, str] = {}
     if args.backend == "gemini":
         translated = translate_gemini(
             entries,
@@ -759,15 +896,26 @@ def main() -> None:
             duration_rewrite=not args.no_duration_rewrite,
             max_speed_ratio=args.max_speed_ratio,
             base_rate_pct=args.base_rate_pct,
+            detect_roles=args.detect_roles,
+            roles_out=roles_map if args.detect_roles else None,
         )
     elif args.backend == "google":
         translated = translate_google(entries, args.src, args.dest)
     else:
         translated = translate_llm(entries, args.backend, args.model, args.genre, args.base_url, args.custom_prompt, batch_size=args.batch_size)
 
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(format_srt(translated), encoding="utf-8")
+    if args.detect_roles and roles_map:
+        out.with_suffix(".roles.json").write_text(json.dumps(roles_map, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Saved {len(roles_map)} speaker role tags -> {out.with_suffix('.roles.json')}")
+    if args.post_info:
+        try:
+            emit_progress(98, "Đang tạo Title, Mô tả & Hashtag...")
+            info = generate_post_info(translated, args.model, args.api_key, args.env_file, args.custom_prompt)
+            (out.parent / "post_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+            (out.parent / "post_info.txt").write_text(format_post_info_txt(info), encoding="utf-8")
+        except Exception as exc:
+            print(f"Post info warning: {exc}", flush=True)
     meta_path = out.parent / ".srt_meta.json"
     meta_path.write_text(
         json.dumps({
@@ -775,9 +923,11 @@ def main() -> None:
             "model": args.model,
             "source_mtime": src_path.stat().st_mtime,
             "vi_mtime": out.stat().st_mtime,
+            "has_roles": bool(roles_map),
         }, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    emit_progress(100, f"Dịch hoàn tất {len(translated)} câu")
     print(f"Translated {len(translated)} cues -> {out}")
 
 

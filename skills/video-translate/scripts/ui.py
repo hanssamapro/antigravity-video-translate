@@ -19,7 +19,8 @@ import webbrowser
 from pathlib import Path
 
 from common import SrtEntry, cleanup_project_temp, ensure_demo_bumper, ffmpeg_exe, format_srt, parse_srt, probe_video
-from translate_srt import check_gemini_keys, collect_gemini_keys, mask_key, parse_api_keys
+from dub import GEMINI_TTS_MODELS, create_or_get_gemini_voice, synth_cues_gemini
+from translate_srt import check_gemini_keys, collect_gemini_keys, format_post_info_txt, generate_post_info, mask_key, parse_api_keys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 STATE_LOCK = threading.Lock()
@@ -967,6 +968,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <textarea id="customPrompt" rows="2" placeholder="Nhập yêu cầu ngữ cảnh hoặc xưng hô riêng..."></textarea>
           </label>
         </div>
+        <div class="row" style="margin:6px 0;">
+          <label class="inline-check" style="flex:1;" title="Gemini nhận diện giọng Nam/Nữ từng câu lưu vào vi.roles.json để lồng tiếng 2 vai"><input type="checkbox" id="detectRoles" checked /> Phân vai Nam/Nữ tự động</label>
+          <label class="inline-check" style="flex:1;" title="Tự viết 3 tiêu đề, mô tả và hashtag lưu thành post_info.txt"><input type="checkbox" id="genPostInfo" checked /> Tạo Title &amp; Hashtag</label>
+        </div>
         <div id="stepBox-translate" class="step-monitor">
           <div class="step-monitor-head">
             <div class="step-monitor-left">
@@ -996,7 +1001,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="srt-scroll">
         <table class="srt-table">
-          <thead><tr><th style="width:124px">Thời gian</th><th style="width:42%">Gốc</th><th>Tiếng Việt</th></tr></thead>
+          <thead><tr><th style="width:118px">Thời gian</th><th style="width:54px">Vai</th><th style="width:40%">Gốc</th><th>Tiếng Việt</th></tr></thead>
           <tbody id="srtBody"></tbody>
         </table>
       </div>
@@ -1009,18 +1014,50 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="subbox">
-        <div class="form-2">
-          <label>Giọng đọc
+        <div class="form-3">
+          <label>Engine giọng đọc
+            <select id="ttsEngine" onchange="toggleTtsFields()">
+              <option value="edge" selected>Edge-TTS (Miễn phí, ổn định)</option>
+              <option value="gemini-lite">Gemini 3.8 Flash-Lite TTS (Voice tự do)</option>
+              <option value="gemini-flash">Gemini 3.8 Flash TTS (Studio Voice tự do)</option>
+            </select>
+          </label>
+          <label id="edgeVoiceWrap">Giọng Edge-TTS
             <select id="voice">
               <option value="vi-VN-NamMinhNeural" selected>Nam Minh (Nam)</option>
               <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
+            </select>
+          </label>
+          <label id="geminiVoiceWrap" style="display:none;">Giọng Gemini TTS
+            <select id="geminiVoice" onchange="toggleTtsFields()">
+              <option value="custom" selected>✨ Tự mô tả giọng (Voice Design)</option>
+              <option value="Kore">Kore (Nữ ấm áp)</option>
+              <option value="Aoede">Aoede (Nữ sáng rõ)</option>
+              <option value="Zephyr">Zephyr (Nữ trẻ trung)</option>
+              <option value="Leda">Leda (Nữ nhẹ nhàng)</option>
+              <option value="Charon">Charon (Nam trầm)</option>
+              <option value="Puck">Puck (Nam năng động)</option>
+              <option value="Fenrir">Fenrir (Nam mạnh mẽ)</option>
+              <option value="Orus">Orus (Nam điềm đạm)</option>
             </select>
           </label>
           <label>Tốc độ
             <input type="text" id="voiceRate" value="+5%" />
           </label>
         </div>
+        <div id="geminiVoiceDesignWrap" style="display:none;flex-direction:column;gap:6px;margin-top:6px;">
+          <div class="row" style="align-items:flex-end;">
+            <label id="voicePromptLabel" style="flex:2;min-width:180px;">Mô tả chất giọng tự do (Voice Design)
+              <input type="text" id="voicePrompt" placeholder="VD: Giọng nam trầm ấm, kể chuyện điện ảnh chậm rãi, rõ ràng" />
+            </label>
+            <label style="flex:1;min-width:120px;">Diễn cảm
+              <input type="text" id="voiceStyle" placeholder="VD: tự nhiên, truyền cảm" />
+            </label>
+            <button class="secondary" type="button" onclick="previewGeminiVoice()">Nghe thử</button>
+          </div>
+        </div>
         <div class="row">
+          <label class="inline-check" style="flex:1;" title="Đọc xen kẽ Nam/Nữ theo cột Vai ở bảng phụ đề"><input type="checkbox" id="multiVoice" checked /> Phân vai Nam/Nữ</label>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" onchange="syncSepVocals(this.checked)" /> Tách nhạc nền</label>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
         </div>
@@ -1192,6 +1229,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span id="outLink" style="font-size:12px;color:var(--muted);"></span>
         <a id="outDownload" href="#" style="display:none;font-size:12.5px;color:#38bdf8;font-weight:700;text-decoration:none;">⬇ Tải kết quả</a>
       </div>
+      <details id="postInfoBox" style="border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(15,23,42,0.55);">
+        <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;color:#cbd5e1;user-select:none;">
+          <span>📋 Bài đăng (Title · Mô tả · Hashtag)</span>
+          <span style="display:flex;gap:6px;">
+            <button class="secondary" type="button" onclick="event.preventDefault();generatePostInfoNow()" style="padding:2px 8px;font-size:11px;">✨ Tạo ngay</button>
+            <button class="secondary" type="button" onclick="event.preventDefault();copyPostInfo()" style="padding:2px 8px;font-size:11px;">Copy</button>
+          </span>
+        </summary>
+        <textarea id="postInfoText" rows="5" readonly placeholder="Chưa có gợi ý bài đăng. Tích 'Tạo Title & Hashtag' khi dịch hoặc bấm '✨ Tạo ngay'." style="margin-top:8px;min-height:92px;"></textarea>
+      </details>
     </div>
 
   </div>
@@ -1612,8 +1659,60 @@ function runTranslate() {
     customPrompt: document.getElementById('customPrompt').value.trim(),
     apiKey: document.getElementById('geminiKey').value.trim(),
     src: document.getElementById('srcLang').value || 'auto',
-    rate: document.getElementById('voiceRate').value
+    rate: document.getElementById('voiceRate').value,
+    detectRoles: document.getElementById('detectRoles').checked,
+    postInfo: document.getElementById('genPostInfo').checked
   });
+}
+
+function toggleTtsFields() {
+  const eng = document.getElementById('ttsEngine').value;
+  const isGem = eng !== 'edge';
+  document.getElementById('edgeVoiceWrap').style.display = isGem ? 'none' : '';
+  document.getElementById('geminiVoiceWrap').style.display = isGem ? '' : 'none';
+  document.getElementById('geminiVoiceDesignWrap').style.display = isGem ? 'flex' : 'none';
+  const gv = document.getElementById('geminiVoice').value;
+  document.getElementById('voicePromptLabel').style.opacity = gv === 'custom' ? '1' : '0.55';
+}
+
+async function previewGeminiVoice() {
+  const eng = document.getElementById('ttsEngine').value;
+  const data = await postJson('/api/preview_gemini_voice', {
+    ttsEngine: eng === 'edge' ? 'gemini-lite' : eng,
+    geminiVoice: document.getElementById('geminiVoice').value,
+    voicePrompt: document.getElementById('voicePrompt').value.trim(),
+    voiceStyle: document.getElementById('voiceStyle').value.trim(),
+    apiKey: document.getElementById('geminiKey').value.trim()
+  });
+  if (data && data.ok && data.audio_b64) {
+    const vidEl = document.getElementById('outVideo');
+    const audEl = document.getElementById('outAudio');
+    vidEl.pause();
+    vidEl.style.display = 'none';
+    audEl.style.display = 'block';
+    audEl.src = 'data:audio/wav;base64,' + data.audio_b64;
+    audEl.load();
+    audEl.play().catch(() => {});
+    document.getElementById('outLink').textContent = 'Đang phát giọng thử Gemini TTS (' + (data.voice_id || '') + ')';
+  }
+}
+
+async function generatePostInfoNow() {
+  const data = await postJson('/api/post_info', {
+    model: document.getElementById('geminiModel').value,
+    apiKey: document.getElementById('geminiKey').value.trim(),
+    customPrompt: document.getElementById('customPrompt').value.trim()
+  });
+  if (data && data.ok) {
+    document.getElementById('postInfoText').value = data.text || '';
+    document.getElementById('postInfoBox').open = true;
+  }
+}
+
+function copyPostInfo() {
+  const txt = document.getElementById('postInfoText').value || '';
+  if (!txt.trim()) return alert('Chưa có nội dung bài đăng để copy.');
+  navigator.clipboard.writeText(txt).then(() => alert('Đã copy Title, Mô tả & Hashtags ✓'));
 }
 
 async function ensureViSrtSynced() {
@@ -1740,11 +1839,16 @@ async function runRenderSub() {
 
 async function runDub() {
   if (!(await ensureViSrtSynced())) return;
+  const eng = document.getElementById('ttsEngine').value;
   postJson('/api/dub', {
     backend: document.getElementById('trBackend').value,
     model: document.getElementById('geminiModel').value,
     apiKey: document.getElementById('geminiKey').value.trim(),
-    voice: document.getElementById('voice').value,
+    ttsEngine: eng,
+    voice: eng === 'edge' ? document.getElementById('voice').value : document.getElementById('geminiVoice').value,
+    voicePrompt: document.getElementById('voicePrompt').value.trim(),
+    voiceStyle: document.getElementById('voiceStyle').value.trim(),
+    multiVoice: document.getElementById('multiVoice').checked,
     rate: document.getElementById('voiceRate').value,
     separateVocals: document.getElementById('sepVocals').checked,
     withSub: document.getElementById('withSub').checked,
@@ -1756,11 +1860,16 @@ async function runDub() {
 
 async function runDubAudio() {
   if (!(await ensureViSrtSynced())) return;
+  const eng = document.getElementById('ttsEngine').value;
   postJson('/api/dub_audio', {
     backend: document.getElementById('trBackend').value,
     model: document.getElementById('geminiModel').value,
     apiKey: document.getElementById('geminiKey').value.trim(),
-    voice: document.getElementById('voice').value,
+    ttsEngine: eng,
+    voice: eng === 'edge' ? document.getElementById('voice').value : document.getElementById('geminiVoice').value,
+    voicePrompt: document.getElementById('voicePrompt').value.trim(),
+    voiceStyle: document.getElementById('voiceStyle').value.trim(),
+    multiVoice: document.getElementById('multiVoice').checked,
     rate: document.getElementById('voiceRate').value,
     ...collectExportOpts()
   });
@@ -1771,6 +1880,7 @@ function collectAllSettings() {
   const model = b === 'gemini'
     ? document.getElementById('geminiModel').value
     : document.getElementById('ollamaModel').value;
+  const eng = document.getElementById('ttsEngine').value;
   return {
     outputMode: document.getElementById('runAllMode').value,
     lang: document.getElementById('srcLang').value,
@@ -1782,7 +1892,13 @@ function collectAllSettings() {
     customPrompt: document.getElementById('customPrompt').value.trim(),
     apiKey: document.getElementById('geminiKey').value.trim(),
     src: document.getElementById('srcLang').value || 'auto',
-    voice: document.getElementById('voice').value,
+    detectRoles: document.getElementById('detectRoles').checked,
+    postInfo: document.getElementById('genPostInfo').checked,
+    ttsEngine: eng,
+    voice: eng === 'edge' ? document.getElementById('voice').value : document.getElementById('geminiVoice').value,
+    voicePrompt: document.getElementById('voicePrompt').value.trim(),
+    voiceStyle: document.getElementById('voiceStyle').value.trim(),
+    multiVoice: document.getElementById('multiVoice').checked,
     rate: document.getElementById('voiceRate').value,
     separateVocals: document.getElementById('sepVocals').checked,
     withSub: document.getElementById('withSub').checked,
@@ -1935,21 +2051,42 @@ document.getElementById('srtBody').addEventListener('change', () => {
   if (srtDirty) saveViSrt(true);
 });
 
+function roleLabel(r) {
+  if (r === 'M') return '♂ Nam';
+  if (r === 'F') return '♀ Nữ';
+  return '·';
+}
+
+function cycleRowRole(btn) {
+  const cur = btn.dataset.role || '';
+  const next = cur === '' ? 'M' : (cur === 'M' ? 'F' : '');
+  btn.dataset.role = next;
+  btn.textContent = roleLabel(next);
+  btn.style.color = next === 'M' ? '#38bdf8' : (next === 'F' ? '#f472b6' : '#94a3b8');
+  srtDirty = true;
+  setSrtStatus('Chưa lưu ●', '#f59e0b');
+}
+
 async function loadSrts() {
   const res = await fetch('/api/srt');
   const data = await res.json();
+  const roles = data.roles || {};
   const tbody = document.getElementById('srtBody');
   tbody.innerHTML = '';
   const maxLen = Math.max(data.source.length, data.vi.length);
   for (let i = 0; i < maxLen; i++) {
     const s = data.source[i] || data.vi[i];
     const v = data.vi[i] || s;
+    const role = roles[String(i + 1)] || '';
+    const rCol = role === 'M' ? '#38bdf8' : (role === 'F' ? '#f472b6' : '#94a3b8');
     const tr = document.createElement('tr');
     tr.dataset.start = v.start_ms;
     tr.dataset.end = v.end_ms;
-    tr.innerHTML = `<td>${v.time_label}</td><td>${(s.text||'').replace(/</g,'&lt;')}</td><td><input type="text" value="${(v.text||'').replace(/"/g,'&quot;')}" /></td>`;
+    tr.innerHTML = `<td>${v.time_label}</td><td><button type="button" class="secondary" data-role="${role}" onclick="cycleRowRole(this)" style="padding:2px 6px;font-size:11px;color:${rCol};">${roleLabel(role)}</button></td><td>${(s.text||'').replace(/</g,'&lt;')}</td><td><input type="text" value="${(v.text||'').replace(/"/g,'&quot;')}" /></td>`;
     tbody.appendChild(tr);
   }
+  document.getElementById('postInfoText').value = data.post_info || '';
+  if (data.post_info) document.getElementById('postInfoBox').open = true;
   hasViSrt = data.vi.length > 0;
   srtDirty = false;
   setSrtStatus(hasViSrt ? 'Đã đồng bộ vi.srt' : '', '#94a3b8');
@@ -1963,17 +2100,22 @@ async function loadSrts() {
 }
 
 async function saveViSrt(silent = false) {
-  const rows = [...document.querySelectorAll('#srtBody tr')].map((tr, i) => ({
-    index: i + 1,
-    start_ms: Number(tr.dataset.start),
-    end_ms: Number(tr.dataset.end),
-    text: tr.querySelector('input').value
-  }));
+  const roles = {};
+  const rows = [...document.querySelectorAll('#srtBody tr')].map((tr, i) => {
+    const rBtn = tr.querySelector('button[data-role]');
+    if (rBtn && rBtn.dataset.role) roles[String(i + 1)] = rBtn.dataset.role;
+    return {
+      index: i + 1,
+      start_ms: Number(tr.dataset.start),
+      end_ms: Number(tr.dataset.end),
+      text: tr.querySelector('input').value
+    };
+  });
   if (!rows.length) {
     if (!silent) alert('Chưa có dữ liệu phụ đề để lưu.');
     return false;
   }
-  const data = await postJson('/api/save_srt', { entries: rows });
+  const data = await postJson('/api/save_srt', { entries: rows, roles });
   if (!data || data.error || !data.ok) return false;
   hasViSrt = true;
   srtDirty = false;
@@ -2129,6 +2271,8 @@ try {
   restoreSel('keyframeSec', 'vt_keyframe_sec');
   restoreSel('watermarkMode', 'vt_wm_mode');
   restoreSel('watermarkPos', 'vt_wm_pos');
+  restoreSel('ttsEngine', 'vt_tts_engine');
+  restoreSel('geminiVoice', 'vt_gem_voice');
   const bindVal = (id, key, isCheck = false) => {
     const el = document.getElementById(id);
     const saved = localStorage.getItem(key);
@@ -2148,12 +2292,18 @@ try {
   bindVal('watermarkText', 'vt_wm_text');
   bindVal('watermarkOpacity', 'vt_wm_opacity');
   bindVal('loudnorm', 'vt_loudnorm', true);
+  bindVal('detectRoles', 'vt_detect_roles', true);
+  bindVal('genPostInfo', 'vt_gen_post_info', true);
+  bindVal('multiVoice', 'vt_multi_voice', true);
+  bindVal('voicePrompt', 'vt_voice_prompt');
+  bindVal('voiceStyle', 'vt_voice_style');
   bindVal('colBrightness', 'vt_col_b');
   bindVal('colContrast', 'vt_col_c');
   bindVal('colSaturation', 'vt_col_s');
   bindVal('colSharpness', 'vt_col_sh');
 } catch {}
 toggleTranslateFields();
+toggleTtsFields();
 </script>
 </body>
 </html>
@@ -2419,9 +2569,18 @@ def make_handler(workdir: Path):
                     return out
 
                 if not pdir:
-                    self._send_json({"source": [], "vi": []})
+                    self._send_json({"source": [], "vi": [], "roles": {}, "post_info": ""})
                 else:
-                    self._send_json({"source": load_list(pdir / "source.srt"), "vi": load_list(pdir / "vi.srt")})
+                    roles_p = pdir / "vi.roles.json"
+                    roles_obj = {}
+                    if roles_p.is_file():
+                        try:
+                            roles_obj = json.loads(roles_p.read_text(encoding="utf-8"))
+                        except Exception:
+                            roles_obj = {}
+                    post_p = pdir / "post_info.txt"
+                    post_txt = post_p.read_text(encoding="utf-8") if post_p.is_file() else ""
+                    self._send_json({"source": load_list(pdir / "source.srt"), "vi": load_list(pdir / "vi.srt"), "roles": roles_obj, "post_info": post_txt})
                 return
 
             if parsed.path.startswith("/media/"):
@@ -2679,6 +2838,10 @@ def make_handler(workdir: Path):
                     rate_str = str(cfg.get("rate") or "").strip().rstrip("%")
                     if rate_str and re.fullmatch(r"[+-]?\d+", rate_str):
                         tr_cmd += ["--base-rate-pct", rate_str]
+                    if cfg.get("detectRoles"):
+                        tr_cmd.append("--detect-roles")
+                    if cfg.get("postInfo"):
+                        tr_cmd.append("--post-info")
                     extra_env: dict[str, str] = {}
                     if backend == "gemini":
                         keys = resolve_gemini_keys(cfg.get("apiKey") or "")
@@ -2764,19 +2927,45 @@ def make_handler(workdir: Path):
                             flags += ["--meta-author", cfg["metaAuthor"].strip()]
                         return True, "OK", flags
 
+                    def resolve_tts_flags_and_env() -> tuple[bool, str, list[str], dict[str, str]]:
+                        eng = (cfg.get("ttsEngine") or "edge").strip()
+                        tts_flags: list[str] = ["--tts-engine", eng]
+                        tts_env: dict[str, str] = {}
+                        if cfg.get("multiVoice"):
+                            tts_flags.append("--multi-voice")
+                        if eng in GEMINI_TTS_MODELS:
+                            keys = resolve_gemini_keys(cfg.get("apiKey") or "")
+                            if not keys:
+                                return False, "Chưa có GEMINI_API_KEY để chạy Gemini 3.8 TTS! Hãy nhập key hoặc nạp .env.", [], {}
+                            tts_env["GEMINI_API_KEYS"] = ",".join(keys)
+                            tts_env["GEMINI_API_KEY"] = keys[0]
+                            tts_flags += ["--voice-cache-file", str(studio_assets_dir / "gemini_voices.json")]
+                            v_sel = (cfg.get("voice") or "Kore").strip()
+                            v_prompt = (cfg.get("voicePrompt") or "").strip()
+                            if v_sel == "custom" or v_prompt:
+                                if not v_prompt:
+                                    return False, "Chưa nhập mô tả giọng đọc tự do (Voice Design)!", [], {}
+                                tts_flags += ["--voice-prompt", v_prompt]
+                            if (cfg.get("voiceStyle") or "").strip():
+                                tts_flags += ["--voice-style", cfg["voiceStyle"].strip()]
+                        return True, "OK", tts_flags, tts_env
+
                     if mode == "audio":
                         ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=True)
                         if not ok_f:
                             return False, msg_f, None
+                        ok_t, msg_t, tts_flags, tts_env = resolve_tts_flags_and_env()
+                        if not ok_t:
+                            return False, msg_t, None
                         out_file = proj_dir / "dubbed_voice.mp3"
                         vid_arg = str(video_file) if video_file and video_file.exists() else "-"
                         e_cmd = [
                             sys.executable, str(SCRIPTS_DIR / "dub.py"), vid_arg, str(srt_file),
                             "--audio-only", "--output", str(out_file),
                             "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate,
-                            *post_flags,
+                            *tts_flags, *post_flags,
                         ]
-                        return True, "OK", {"step_key": "export", "job_name": "Xuất Audio MP3", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed_voice.mp3"}
+                        return True, "OK", {"step_key": "export", "job_name": "Xuất Audio MP3", "cmd": e_cmd, "extra_env": tts_env, "output_path": f"{proj_dir.name}/dubbed_voice.mp3"}
                     if not video_file or not video_file.exists():
                         return False, "Chưa có file video trong thư mục này.", None
                     ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=False)
@@ -2791,6 +2980,9 @@ def make_handler(workdir: Path):
                             e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
                         e_cmd += post_flags
                         return True, "OK", {"step_key": "export", "job_name": "Xuất VietSub MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/vietsub.mp4"}
+                    ok_t, msg_t, tts_flags, tts_env = resolve_tts_flags_and_env()
+                    if not ok_t:
+                        return False, msg_t, None
                     out_file = proj_dir / "dubbed.mp4"
                     e_cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
                     if cfg.get("separateVocals"):
@@ -2799,8 +2991,8 @@ def make_handler(workdir: Path):
                         e_cmd += ["--with-sub", "--mask-mode", cfg.get("maskMode", "none")]
                         if cfg.get("maskBox"):
                             e_cmd += ["--mask-box", cfg["maskBox"]]
-                    e_cmd += post_flags
-                    return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
+                    e_cmd += [*tts_flags, *post_flags]
+                    return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "extra_env": tts_env, "output_path": f"{proj_dir.name}/dubbed.mp4"}
 
                 return b_transcribe, b_translate, b_export
 
@@ -3015,9 +3207,76 @@ def make_handler(workdir: Path):
                 self._send_json({"started": True, "queued": len(pending_ids)})
                 return
 
+            if parsed.path == "/api/preview_gemini_voice":
+                import asyncio, base64
+
+                eng = (body.get("ttsEngine") or "gemini-lite").strip()
+                tts_model = GEMINI_TTS_MODELS.get(eng, "gemini-3.8-flash-lite-tts")
+                keys = resolve_gemini_keys(body.get("apiKey") or "")
+                if not keys:
+                    self._send_json({"error": "Chưa có GEMINI_API_KEY để thử giọng Gemini TTS."}, status=400)
+                    return
+                v_sel = (body.get("geminiVoice") or "Kore").strip()
+                v_prompt = (body.get("voicePrompt") or "").strip()
+                v_style = (body.get("voiceStyle") or "").strip()
+                try:
+                    voice_id = v_sel
+                    sample_bytes = None
+                    if v_sel == "custom" or v_prompt:
+                        if not v_prompt:
+                            self._send_json({"error": "Hãy nhập mô tả giọng đọc ở ô Voice Design."}, status=400)
+                            return
+                        voice_id, sample_bytes = create_or_get_gemini_voice(
+                            v_prompt, tts_model, keys, cache_path=studio_assets_dir / "gemini_voices.json"
+                        )
+                    if not sample_bytes:
+                        with tempfile.TemporaryDirectory() as tmp_v:
+                            wav_paths = asyncio.run(
+                                synth_cues_gemini(
+                                    [SrtEntry(1, 0, 3000, "Xin chào, đây là giọng đọc thử của Video Translate Studio.")],
+                                    Path(tmp_v),
+                                    [voice_id],
+                                    tts_model,
+                                    keys,
+                                    style=v_style,
+                                    concurrency=1,
+                                )
+                            )
+                            sample_bytes = wav_paths[0].read_bytes()
+                    self._send_json({"ok": True, "voice_id": voice_id, "audio_b64": base64.b64encode(sample_bytes).decode("ascii")})
+                except Exception as exc:
+                    self._send_json({"error": f"Lỗi tạo giọng thử Gemini: {exc}"}, status=400)
+                return
+
             pdir = active_dir()
             if not pdir:
                 self._send_json({"error": "Chưa chọn hoặc tải video nào lên."}, status=400)
+                return
+
+            if parsed.path == "/api/post_info":
+                vi_path = pdir / "vi.srt"
+                srt_src = vi_path if vi_path.is_file() else (pdir / "source.srt")
+                if not srt_src.is_file():
+                    self._send_json({"error": "Chưa có file vi.srt hoặc source.srt trong project này."}, status=400)
+                    return
+                entries = parse_srt(srt_src.read_text(encoding="utf-8"))
+                if not entries:
+                    self._send_json({"error": "File phụ đề rỗng."}, status=400)
+                    return
+                try:
+                    keys = resolve_gemini_keys(body.get("apiKey") or "")
+                    info = generate_post_info(
+                        entries,
+                        model=(body.get("model") or "gemini-3.5-flash-lite").strip(),
+                        api_key=",".join(keys) if keys else None,
+                        custom_prompt=(body.get("customPrompt") or "").strip(),
+                    )
+                    (pdir / "post_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+                    txt = format_post_info_txt(info)
+                    (pdir / "post_info.txt").write_text(txt, encoding="utf-8")
+                    self._send_json({"ok": True, "info": info, "text": txt})
+                except Exception as exc:
+                    self._send_json({"error": f"Lỗi tạo bài đăng: {exc}"}, status=400)
                 return
 
             if parsed.path == "/api/save_srt":
@@ -3028,6 +3287,14 @@ def make_handler(workdir: Path):
                 entries = [SrtEntry(e["index"], e["start_ms"], e["end_ms"], e["text"]) for e in raw_entries]
                 vi_path = pdir / "vi.srt"
                 vi_path.write_text(format_srt(entries), encoding="utf-8")
+                roles_in = body.get("roles")
+                if isinstance(roles_in, dict):
+                    clean_roles = {str(k): str(v).strip().upper() for k, v in roles_in.items() if str(v).strip().upper() in ("M", "F")}
+                    roles_p = pdir / "vi.roles.json"
+                    if clean_roles:
+                        roles_p.write_text(json.dumps(clean_roles, ensure_ascii=False, indent=2), encoding="utf-8")
+                    elif roles_p.exists():
+                        roles_p.unlink()
                 meta_path = pdir / ".srt_meta.json"
                 meta = {"backend": "manual"}
                 if meta_path.exists():
@@ -3074,7 +3341,7 @@ def make_handler(workdir: Path):
                 if not ok or not step:
                     self._send_json({"error": msg}, status=400)
                     return
-                run_job(step["cmd"], step["output_path"], job_name=step["job_name"], step_key="export")
+                run_job(step["cmd"], step["output_path"], extra_env=step.get("extra_env"), job_name=step["job_name"], step_key="export")
                 self._send_json({"started": True})
                 return
 
@@ -3102,7 +3369,7 @@ def make_handler(workdir: Path):
                 if not ok or not step:
                     self._send_json({"error": msg}, status=400)
                     return
-                run_job(step["cmd"], step["output_path"], job_name=step["job_name"], step_key="export")
+                run_job(step["cmd"], step["output_path"], extra_env=step.get("extra_env"), job_name=step["job_name"], step_key="export")
             elif parsed.path == "/api/run_all":
                 mode = (body.get("outputMode") or "dub").strip()
                 if mode not in ("dub", "sub", "audio"):

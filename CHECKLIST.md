@@ -16,14 +16,13 @@ Khi về nhà mở repo lên, chỉ cần chọn từng mục `[ ]` bên dưới
     1. **Voice Design tự do**: mô tả giọng bằng thuộc tính (giới tính, độ tuổi, ngữ điệu) để tạo giọng đọc riêng không đụng hàng với Edge-TTS.
     2. **Zero-shot Voice Cloning xuyên ngôn ngữ**: trích 5–10s giọng gốc của nhân vật trong video (hoặc nạp file mẫu) → cho đọc tiếng Việt bằng chính chất giọng đó.
   - Tích hợp làm engine tùy chọn trong `dub.py` + dropdown chọn Engine trên Web UI: `Edge-TTS (Nhanh/Nhẹ)` · `OmniVoice (Local AI / Clone giọng)` · `Gemini 3.8 TTS (Cloud Voice Design)`.
-- [ ] **Tùy chọn Cloud Voice Design nhẹ cho máy yếu (`gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts`)**
-  - Dành cho trường hợp máy không có GPU/VRAM để chạy `OmniVoice`: tận dụng luôn `GEMINI_API_KEY` hiện có gọi `POST /v1beta/voices` (`type="prompted"`) + `speech_metadata` để tạo giọng tiếng Việt tự do theo prompt.
+- [x] **Tùy chọn Cloud Voice Design tự do (`gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts`)**
+  - Tận dụng luôn `GEMINI_API_KEY` hiện có gọi `POST /v1beta/voices` (`type="prompted"`) + `POST /v1beta/interactions` (`speech_metadata`) để tạo và nghe thử giọng tiếng Việt tự do theo prompt.
 - [x] **Tách Vocal 1 lần dùng chung cho cả `transcribe.py` và `dub.py`**
   - Khi bật chế độ video nhạc nền to, chạy `demucs` 1 lần để cache `vocals.wav` + `no_vocals.wav` trong thư mục project.
   - `transcribe.py` nghe trên `vocals.wav` (giảm rớt thoại/nghe nhầm chữ do BGM), sau đó `dub.py` tái sử dụng thẳng `no_vocals.wav` khỏi tách lại lần 2.
-- [ ] **Tổng hợp giọng song song + Phân vai Nam/Nữ** *(đã xong `Semaphore(4)` song song trong `dub.py`; còn phần Phân vai Nam/Nữ)*
-  - Nâng `dub.py` gọi TTS song song có giới hạn (`Semaphore(3..4)`) thay vì đợi tuần tự từng câu.
-  - Cho phép Gemini gắn nhãn người nói `[Nam]` / `[Nữ]` khi dịch hội thoại để tự đổi 2 giọng khi lồng tiếng.
+- [x] **Tổng hợp giọng song song + Phân vai Nam/Nữ**
+  - Nâng `dub.py` gọi TTS song song (`Semaphore(4)`) và đọc xen kẽ giọng Nam/Nữ theo `vi.roles.json` (tự nhận diện khi dịch + sửa trực tiếp từng dòng trên bảng phụ đề).
 
 ---
 

@@ -3,6 +3,9 @@
 import argparse
 import array
 import asyncio
+import base64
+import hashlib
+import json
 import math
 import os
 import re
@@ -10,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -35,8 +40,13 @@ from common import (
     run_video_render_with_fallback,
 )
 from render_sub import build_video_filter
+from translate_srt import collect_gemini_keys, gemini_call_with_pool
 
 SAMPLE_RATE = 44100
+GEMINI_TTS_MODELS = {
+    "gemini-lite": "gemini-3.8-flash-lite-tts",
+    "gemini-flash": "gemini-3.8-flash-tts",
+}
 
 
 def normalize_rate(rate: str | None) -> str:
@@ -67,7 +77,14 @@ def atempo_chain(speed: float) -> str:
     return ",".join(stages)
 
 
-async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: str, concurrency: int = 4) -> list[Path]:
+async def synth_cues(
+    entries: list[SrtEntry],
+    tmp_dir: Path,
+    voice: str,
+    rate: str,
+    concurrency: int = 4,
+    cue_voices: list[str] | None = None,
+) -> list[Path]:
     import edge_tts
 
     safe_rate = normalize_rate(rate)
@@ -79,11 +96,12 @@ async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: s
         nonlocal completed
         mp3_path = tmp_dir / f"cue_{i:04d}.mp3"
         text = e.text.replace("\n", " ").strip() or "..."
+        target_voice = cue_voices[i] if (cue_voices and i < len(cue_voices)) else voice
         last_err: Exception | None = None
         async with sem:
             for attempt in range(5):
                 try:
-                    comm = edge_tts.Communicate(text, voice=voice, rate=safe_rate)
+                    comm = edge_tts.Communicate(text, voice=target_voice, rate=safe_rate)
                     await comm.save(str(mp3_path))
                     if mp3_path.exists() and mp3_path.stat().st_size > 0:
                         last_err = None
@@ -97,6 +115,188 @@ async def synth_cues(entries: list[SrtEntry], tmp_dir: Path, voice: str, rate: s
         pct = int(5 + (completed / max(1, total)) * 38)
         emit_progress(pct, f"Đang tạo giọng Edge-TTS {completed}/{total}...")
         return mp3_path
+
+    return list(await asyncio.gather(*(synth_one(i, e) for i, e in enumerate(entries))))
+
+
+def load_roles_map(srt_path: Path, roles_file: str | None = None) -> dict[str, str]:
+    """Load optional per-cue speaker role tags (`M`/`F`) from JSON."""
+    cand = Path(roles_file) if roles_file else srt_path.with_suffix(".roles.json")
+    if not cand.is_file():
+        return {}
+    try:
+        raw = json.loads(cand.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): str(v).strip().upper() for k, v in raw.items() if str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def resolve_cue_voices(
+    entries: list[SrtEntry],
+    default_voice: str,
+    multi_voice: bool = False,
+    roles_map: dict[str, str] | None = None,
+    male_voice: str = "",
+    female_voice: str = "",
+) -> list[str]:
+    if not multi_voice or not roles_map:
+        return [default_voice] * len(entries)
+    out: list[str] = []
+    for e in entries:
+        r = roles_map.get(str(e.index), "")
+        if r == "M" and male_voice:
+            out.append(male_voice)
+        elif r == "F" and female_voice:
+            out.append(female_voice)
+        else:
+            out.append(default_voice)
+    return out
+
+
+def _post_gemini_api(url: str, key: str, payload: dict, timeout: int = 90) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _extract_audio_bytes_from_interaction(data: dict) -> bytes:
+    out_audio = data.get("output_audio")
+    if isinstance(out_audio, dict) and out_audio.get("data"):
+        return base64.b64decode(out_audio["data"])
+    for step in data.get("steps") or []:
+        if step.get("type") == "model_output":
+            for block in reversed(step.get("content") or []):
+                if block.get("type") == "audio" and block.get("data"):
+                    return base64.b64decode(block["data"])
+    for out in data.get("outputs") or []:
+        if out.get("type") == "audio" and out.get("data"):
+            return base64.b64decode(out["data"])
+    raise RuntimeError("Gemini TTS không trả về dữ liệu audio.")
+
+
+def create_or_get_gemini_voice(
+    prompt: str,
+    tts_model: str,
+    keys: list[str],
+    gender: str = "neutral",
+    cache_path: Path | None = None,
+    force_refresh: bool = False,
+) -> tuple[str, bytes | None]:
+    """Design (or fetch cached) persistent Gemini Voice Design `voice_id` from natural-language prompt."""
+    clean_p = (prompt or "").strip()
+    if not clean_p:
+        raise ValueError("Chưa nhập mô tả giọng đọc cho Voice Design.")
+
+    cache_key = hashlib.sha1(f"{tts_model}|{gender}|{clean_p}".encode("utf-8")).hexdigest()[:16]
+    cache_data: dict = {}
+    if cache_path and cache_path.is_file():
+        try:
+            cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache_data = {}
+    if not force_refresh and isinstance(cache_data.get(cache_key), dict):
+        vid = str(cache_data[cache_key].get("voice_id") or "").strip()
+        if vid:
+            return vid, None
+
+    url = "https://generativelanguage.googleapis.com/v1beta/voices"
+
+    def _create_call(m: str, k: str) -> dict:
+        voice_obj = {
+            "model": m,
+            "type": "prompted",
+            "display_name": f"Studio Voice {cache_key[:6]}",
+            "language_code": "vi-VN",
+            "prompted": {"input": clean_p},
+        }
+        if gender in ("male", "female"):
+            voice_obj["gender"] = gender
+        try:
+            return _post_gemini_api(url, k, {"store": True, "voice": voice_obj}, timeout=90)
+        except urllib.error.HTTPError as exc:
+            body_err = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 400 and "language" in body_err.lower():
+                voice_obj.pop("language_code", None)
+                return _post_gemini_api(url, k, {"store": True, "voice": voice_obj}, timeout=90)
+            raise
+
+    resp, _, _ = gemini_call_with_pool(keys, tts_model, _create_call, fallback_model="gemini-3.8-flash-lite-tts")
+    assert isinstance(resp, dict)
+    voice_id = str(resp.get("id") or "").strip()
+    if not voice_id:
+        raise RuntimeError(f"Tạo giọng Gemini thất bại: {resp}")
+
+    sample_bytes = None
+    sa = resp.get("sample_audio")
+    if isinstance(sa, dict) and sa.get("data"):
+        sample_bytes = base64.b64decode(sa["data"])
+
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_data[cache_key] = {"voice_id": voice_id, "prompt": clean_p, "model": tts_model}
+        cache_path.write_text(json.dumps(cache_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return voice_id, sample_bytes
+
+
+async def synth_cues_gemini(
+    entries: list[SrtEntry],
+    tmp_dir: Path,
+    cue_voices: list[str],
+    tts_model: str,
+    keys: list[str],
+    style: str = "",
+    concurrency: int = 3,
+) -> list[Path]:
+    """Synthesize cues using Gemini 3.8 TTS via Interactions API across the Gemini API key pool."""
+    total = len(entries)
+    sem = asyncio.Semaphore(max(1, min(concurrency, 3)))
+    completed = 0
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    clean_style = (style or "").strip()
+
+    async def synth_one(i: int, e: SrtEntry) -> Path:
+        nonlocal completed
+        wav_path = tmp_dir / f"cue_{i:04d}.wav"
+        text = e.text.replace("\n", " ").strip() or "..."
+        target_voice = cue_voices[i] if i < len(cue_voices) else "Kore"
+        content_item: dict = {"type": "text", "text": text}
+        if clean_style:
+            content_item["annotations"] = [{"type": "speech_metadata", "style": clean_style}]
+
+        def _sync_call() -> bytes:
+            def _do(m: str, k: str) -> bytes:
+                payload = {
+                    "model": m,
+                    "input": [{"type": "user_input", "content": [content_item]}],
+                    "response_format": {"type": "audio"},
+                    "generation_config": {"speech_config": [{"voice": target_voice}]},
+                }
+                return _extract_audio_bytes_from_interaction(_post_gemini_api(url, k, payload, timeout=90))
+
+            audio_bytes, _, _ = gemini_call_with_pool(
+                keys,
+                tts_model,
+                _do,
+                fallback_model="gemini-3.8-flash-lite-tts",
+                start_idx=i,
+            )
+            return audio_bytes  # type: ignore[return-value]
+
+        async with sem:
+            audio_data = await asyncio.to_thread(_sync_call)
+            wav_path.write_bytes(audio_data)
+
+        completed += 1
+        pct = int(5 + (completed / max(1, total)) * 38)
+        emit_progress(pct, f"Đang tạo giọng Gemini TTS {completed}/{total}...")
+        return wav_path
 
     return list(await asyncio.gather(*(synth_one(i, e) for i, e in enumerate(entries))))
 
@@ -199,7 +399,17 @@ def main() -> None:
     ap.add_argument("srt", help="Translated Vietnamese SRT file")
     ap.add_argument("--output", default="output/dubbed.mp4", help="Output MP4 (or MP3/WAV with --audio-only)")
     ap.add_argument("--audio-only", action="store_true", help="Export only the synced Vietnamese voiceover audio file (skip video render)")
-    ap.add_argument("--voice", default="vi-VN-NamMinhNeural", help="edge-tts voice (vi-VN-NamMinhNeural / vi-VN-HoaiMyNeural)")
+    ap.add_argument("--voice", default="vi-VN-NamMinhNeural", help="Default voice (Edge-TTS voice or Gemini prebuilt/voice_id)")
+    ap.add_argument("--tts-engine", default="edge", choices=["edge", "gemini-lite", "gemini-flash"], help="TTS synthesis backend")
+    ap.add_argument("--voice-prompt", default="", help="Free-form Voice Design prompt when using Gemini TTS")
+    ap.add_argument("--voice-style", default="", help="Optional turn-level speech style (Gemini TTS, e.g. 'natural and expressive')")
+    ap.add_argument("--voice-cache-file", default=None, help="JSON path caching designed Gemini voice IDs")
+    ap.add_argument("--api-key", default=None, help="Gemini API key(s) for Gemini TTS")
+    ap.add_argument("--env-file", default=None, help="Optional .env file for Gemini TTS")
+    ap.add_argument("--multi-voice", action="store_true", help="Switch male/female voices automatically using <srt>.roles.json")
+    ap.add_argument("--roles-file", default=None, help="Optional speaker role map JSON path")
+    ap.add_argument("--male-voice", default="", help="Male voice override when --multi-voice is set")
+    ap.add_argument("--female-voice", default="", help="Female voice override when --multi-voice is set")
     ap.add_argument("--rate", default="+5%", help="edge-tts base speaking rate, e.g. +0%%, +10%%")
     ap.add_argument("--max-speed", type=float, default=1.6, help="Max auto-fit speedup per cue")
     ap.add_argument("--tts-concurrency", type=int, default=4, help="Max parallel Edge-TTS requests")
@@ -222,10 +432,11 @@ def main() -> None:
     add_video_polish_args(ap)
     args = ap.parse_args()
 
-    try:
-        import edge_tts  # noqa: F401
-    except ImportError:
-        sys.exit("edge-tts not installed. Run scripts/doctor.py first.")
+    if args.tts_engine == "edge":
+        try:
+            import edge_tts  # noqa: F401
+        except ImportError:
+            sys.exit("edge-tts not installed. Run scripts/doctor.py first.")
 
     srt_path = Path(args.srt).resolve()
     out = Path(args.output).resolve()
@@ -234,6 +445,8 @@ def main() -> None:
     entries = parse_srt(srt_path.read_text(encoding="utf-8"))
     if not entries:
         sys.exit(f"No subtitle entries in {srt_path}")
+
+    roles_map = load_roles_map(srt_path, args.roles_file) if args.multi_voice else {}
 
     has_video = args.video not in ("-", "none", "NONE", "") and Path(args.video).exists()
     if not has_video and not args.audio_only:
@@ -258,8 +471,37 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             emit_progress(4, f"Đang tạo giọng đọc {len(entries)} câu...")
-            print(f"Synthesizing {len(entries)} cues with {args.voice}...", flush=True)
-            mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate, concurrency=args.tts_concurrency))
+            if args.tts_engine in GEMINI_TTS_MODELS:
+                tts_model = GEMINI_TTS_MODELS[args.tts_engine]
+                g_keys = collect_gemini_keys(args.api_key, args.env_file)
+                if not g_keys:
+                    sys.exit("Chưa có GEMINI_API_KEY để chạy Gemini 3.8 TTS! Hãy nhập API Key hoặc nạp .env.")
+                base_voice = args.voice if (args.voice and "Neural" not in args.voice) else "Kore"
+                if (args.voice_prompt or "").strip():
+                    emit_progress(3, "Đang tạo/nạp Voice Design tự do từ Gemini...")
+                    cache_p = Path(args.voice_cache_file) if args.voice_cache_file else (srt_path.parent / ".gemini_voices.json")
+                    base_voice, _ = create_or_get_gemini_voice(args.voice_prompt, tts_model, g_keys, cache_path=cache_p)
+                m_voice = args.male_voice or "Charon"
+                f_voice = args.female_voice or "Kore"
+                cue_voices = resolve_cue_voices(entries, base_voice, args.multi_voice, roles_map, m_voice, f_voice)
+                print(f"Synthesizing {len(entries)} cues with {tts_model} (base={base_voice}, multi_voice={bool(args.multi_voice and roles_map)})...", flush=True)
+                mp3s = asyncio.run(
+                    synth_cues_gemini(
+                        entries,
+                        tmp_dir,
+                        cue_voices,
+                        tts_model,
+                        g_keys,
+                        style=args.voice_style,
+                        concurrency=args.tts_concurrency,
+                    )
+                )
+            else:
+                m_voice = args.male_voice or "vi-VN-NamMinhNeural"
+                f_voice = args.female_voice or "vi-VN-HoaiMyNeural"
+                cue_voices = resolve_cue_voices(entries, args.voice, args.multi_voice, roles_map, m_voice, f_voice)
+                print(f"Synthesizing {len(entries)} cues with {args.voice} (multi_voice={bool(args.multi_voice and roles_map)})...", flush=True)
+                mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate, concurrency=args.tts_concurrency, cue_voices=cue_voices))
             emit_progress(55 if args.audio_only else 45, "Đang ghép timeline giọng nói...")
             dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
 
