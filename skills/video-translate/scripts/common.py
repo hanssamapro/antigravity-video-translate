@@ -688,182 +688,6 @@ def ensure_demo_bumper(kind: str, out_path: Path | None = None, force: bool = Fa
     target = Path(out_path) if out_path else (ASSETS_DIR / f"{kind}_demo.mp4")
     if not force and target.is_file() and target.stat().st_size > 8192:
         return target
-
-
-def resolve_bumper_path(spec: str | None, kind: str) -> Path | None:
-    """Resolve 'demo' or a custom bumper file path to an existing video Path."""
-    val = (spec or "").strip()
-    if not val or val.lower() in ("none", "off", "0"):
-        return None
-    if val.lower() == "demo":
-        return ensure_demo_bumper(kind)
-    p = Path(val).resolve()
-    if not p.is_file():
-        raise FileNotFoundError(f"Không tìm thấy file {kind}: {val}")
-    return p
-
-
-COLOR_PRESETS: dict[str, tuple[float, float, float, float]] = {
-    "none": (0.0, 1.0, 1.0, 0.0),
-    "vivid": (0.03, 1.08, 1.15, 0.40),
-    "cinema": (-0.02, 1.12, 0.94, 0.30),
-    "crisp": (0.02, 1.05, 1.06, 0.65),
-    "warm": (0.02, 1.06, 1.10, 0.25),
-}
-
-
-def resolve_color_settings(
-    preset: str = "none",
-    brightness: float | None = None,
-    contrast: float | None = None,
-    saturation: float | None = None,
-    sharpness: float | None = None,
-) -> tuple[float, float, float, float]:
-    """Resolve color preset overridden by any explicit slider values."""
-    pb, pc, psat, psharp = COLOR_PRESETS.get((preset or "none").strip().lower(), (0.0, 1.0, 1.0, 0.0))
-    b = max(-0.5, min(0.5, float(pb if brightness is None else brightness)))
-    c = max(0.5, min(2.0, float(pc if contrast is None else contrast)))
-    sat = max(0.0, min(2.5, float(psat if saturation is None else saturation)))
-    sh = max(0.0, min(1.5, float(psharp if sharpness is None else sharpness)))
-    return b, c, sat, sh
-
-
-def detect_black_bars(video: Path, width: int, height: int, dur_s: float) -> tuple[int, int, int, int] | None:
-    """Sample frames with FFmpeg cropdetect to locate non-black active frame bounds."""
-    ff = ffmpeg_exe()
-    samples = [max(0.0, dur_s * frac) for frac in (0.18, 0.50, 0.80)] if dur_s > 2.5 else [0.0]
-    found: list[tuple[int, int, int, int]] = []
-    for t in samples:
-        proc = subprocess.run(
-            [ff, "-hide_banner", "-ss", f"{t:.2f}", "-i", str(video), "-t", "0.8", "-vf", "cropdetect=24:2:0", "-f", "null", "-"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        for m in re.finditer(r"crop=(\d+):(\d+):(\d+):(\d+)", proc.stderr or ""):
-            cw, ch, cx, cy = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-            if cw >= width * 0.45 and ch >= height * 0.45 and cw <= width and ch <= height:
-                found.append((cw, ch, cx, cy))
-    if not found:
-        return None
-    x0 = min(cx for _, _, cx, _ in found)
-    y0 = min(cy for _, _, _, cy in found)
-    x1 = max(cx + cw for cw, _, cx, _ in found)
-    y1 = max(cy + ch for _, ch, _, cy in found)
-    cw = max(16, (x1 - x0) & ~1)
-    ch = max(16, (y1 - y0) & ~1)
-    cw = min(cw, width - x0) & ~1
-    ch = min(ch, height - y0) & ~1
-    if width - cw < 12 and height - ch < 12:
-        return None
-    return cw, ch, x0, y0
-
-
-def compose_video_polish_filter(
-    video: Path,
-    width: int,
-    height: int,
-    dur_s: float,
-    mask_filter: str = "",
-    auto_crop: bool = False,
-    crop_pct: float = 0.0,
-    layout: str = "keep",
-    color_preset: str = "none",
-    brightness: float | None = None,
-    contrast: float | None = None,
-    saturation: float | None = None,
-    sharpness: float | None = None,
-    fade_sec: float = 0.0,
-    ass_filename: str | None = None,
-) -> tuple[str, int, int]:
-    """Chain mask -> crop -> color/sharpness -> layout(9:16) -> fade -> ASS subtitles.
-
-    Returns `(filter_graph, final_width, final_height)`. Note `filter_graph` ends with `[v]`
-    unless no video ops and no subtitles are requested (when `filter_graph` is empty).
-    """
-    parts: list[str] = []
-    cur_pad = "[0:v]"
-    cur_w, cur_h = width, height
-
-    if mask_filter:
-        parts.append(mask_filter)
-        cur_pad = "[vmask]"
-
-    # 1. Crop (auto black bars + optional edge trim %)
-    cx, cy, cw, ch = 0, 0, cur_w, cur_h
-    if auto_crop:
-        bar_box = detect_black_bars(video, cur_w, cur_h, dur_s)
-        if bar_box:
-            cw, ch, cx, cy = bar_box
-    pct = max(0.0, min(15.0, float(crop_pct or 0.0)))
-    if pct > 0.0:
-        dx = int(round(cw * (pct / 100.0)))
-        dy = int(round(ch * (pct / 100.0)))
-        cx += dx
-        cy += dy
-        cw = max(16, (cw - 2 * dx) & ~1)
-        ch = max(16, (ch - 2 * dy) & ~1)
-    if (cx, cy, cw, ch) != (0, 0, cur_w, cur_h):
-        parts.append(f"{cur_pad}crop={cw}:{ch}:{cx}:{cy}[vcrop]")
-        cur_pad = "[vcrop]"
-        cur_w, cur_h = cw, ch
-
-    # 2. Color grading & sharpening
-    b, c, sat, sh = resolve_color_settings(color_preset, brightness, contrast, saturation, sharpness)
-    color_ops: list[str] = []
-    if abs(b) > 1e-3 or abs(c - 1.0) > 1e-3 or abs(sat - 1.0) > 1e-3:
-        color_ops.append(f"eq=brightness={b:.3f}:contrast={c:.3f}:saturation={sat:.3f}")
-    if sh > 1e-3:
-        color_ops.append(f"unsharp=5:5:{sh:.2f}:5:5:0.0")
-    if color_ops:
-        parts.append(f"{cur_pad}{','.join(color_ops)}[vcol]")
-        cur_pad = "[vcol]"
-
-    # 3. Framing / Layout (optional 9:16 vertical TikTok/Shorts canvas)
-    lay = (layout or "keep").strip().lower()
-    if lay in ("9x16", "9:16", "vertical"):
-        tw, th = 1080, 1920
-        parts.append(
-            f"{cur_pad}split=2[lbg][lfg];"
-            f"[lbg]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=24:2,eq=brightness=-0.10[lbg2];"
-            f"[lfg]scale={tw}:{th}:force_original_aspect_ratio=decrease,crop=trunc(iw/2)*2:trunc(ih/2)*2[lfg2];"
-            f"[lbg2][lfg2]overlay=(W-w)/2:(H-h)/2[vlay]"
-        )
-        cur_pad = "[vlay]"
-        cur_w, cur_h = tw, th
-
-    # 4. Fade-in / fade-out + ASS subtitles burned last at final canvas size
-    tail_ops: list[str] = []
-    fsec = max(0.0, min(2.0, float(fade_sec or 0.0)))
-    if fsec > 0.05 and dur_s > fsec * 2.2:
-        tail_ops.append(f"fade=t=in:st=0:d={fsec:.2f}")
-        tail_ops.append(f"fade=t=out:st={dur_s - fsec:.2f}:d={fsec:.2f}")
-    if ass_filename:
-        tail_ops.append(f"ass={ass_filename}")
-    if tail_ops:
-        parts.append(f"{cur_pad}{','.join(tail_ops)}[v]")
-        cur_pad = "[v]"
-    elif parts:
-        parts[-1] = re.sub(r"\[[^\]]+\]$", "[v]", parts[-1])
-        cur_pad = "[v]"
-
-    return ";".join(parts), cur_w, cur_h
-
-
-def add_video_polish_args(ap) -> None:
-    """Register shared color, crop, framing layout, fade, and keyframe CLI flags."""
-    ap.add_argument("--color-preset", default="none", choices=list(COLOR_PRESETS.keys()), help="Color grading preset")
-    ap.add_argument("--brightness", type=float, default=None, help="Brightness override (-0.5..0.5)")
-    ap.add_argument("--contrast", type=float, default=None, help="Contrast override (0.5..2.0)")
-    ap.add_argument("--saturation", type=float, default=None, help="Saturation override (0.0..2.5)")
-    ap.add_argument("--sharpness", type=float, default=None, help="Unsharp strength (0.0..1.5)")
-    ap.add_argument("--auto-crop", action="store_true", help="Auto-crop black letterbox/pillarbox bars")
-    ap.add_argument("--crop-pct", type=float, default=0.0, help="Trim edge percentage per side (0..15)")
-    ap.add_argument("--layout", default="keep", choices=["keep", "9x16"], help="Output frame layout")
-    ap.add_argument("--fade-sec", type=float, default=0.0, help="Video fade-in/out duration (seconds)")
-    ap.add_argument("--keyframe-sec", type=float, default=0.0, help="Force GOP keyframe interval in seconds (e.g. 2.0)")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     w, h = 1280, 720
@@ -972,6 +796,18 @@ COLOR_PRESETS: dict[str, tuple[float, float, float, float]] = {
     "warm": (0.02, 1.06, 1.10, 0.25),
 }
 
+LAYOUT_DIMS: dict[str, tuple[int, int]] = {
+    "16x9": (1920, 1080),
+    "16:9": (1920, 1080),
+    "landscape": (1920, 1080),
+    "9x16": (1080, 1920),
+    "9:16": (1080, 1920),
+    "vertical": (1080, 1920),
+    "1x1": (1080, 1080),
+    "1:1": (1080, 1080),
+    "square": (1080, 1080),
+}
+
 
 def resolve_color_settings(
     preset: str = "none",
@@ -1022,6 +858,130 @@ def detect_black_bars(video: Path, width: int, height: int, dur_s: float) -> tup
     return cw, ch, x0, y0
 
 
+def create_watermark_png(
+    out_png: Path,
+    canvas_w: int,
+    canvas_h: int,
+    logo_path: Path | None = None,
+    text: str = "",
+    opacity: float = 0.75,
+) -> bool:
+    """Create a scaled RGBA watermark PNG from a logo image or channel text badge."""
+    from PIL import Image, ImageDraw
+
+    op = max(0.1, min(1.0, float(opacity)))
+    if logo_path and Path(logo_path).is_file():
+        img = Image.open(logo_path).convert("RGBA")
+        target_h = max(24, min(96, int(min(canvas_w, canvas_h) * 0.065)))
+        scale = target_h / max(1, img.height)
+        target_w = max(24, min(int(canvas_w * 0.28), int(round(img.width * scale))))
+        if img.width > 0 and img.height > 0:
+            ratio = min(target_w / img.width, target_h / img.height)
+            nw, nh = max(8, int(round(img.width * ratio))), max(8, int(round(img.height * ratio)))
+            img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+        if op < 0.999:
+            r, g, b, a = img.split()
+            a = a.point(lambda px: int(round(px * op)))
+            img = Image.merge("RGBA", (r, g, b, a))
+        img.save(out_png)
+        return True
+
+    clean_txt = (text or "").strip()
+    if not clean_txt:
+        return False
+
+    fs = max(18, min(38, int(min(canvas_w, canvas_h) * 0.032)))
+    font = _load_studio_font(fs, bold=True)
+    dummy = Image.new("RGBA", (10, 10))
+    bb = ImageDraw.Draw(dummy).textbbox((0, 0), clean_txt, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    pad_x, pad_y = max(12, fs // 2), max(6, fs // 3)
+    bw, bh = tw + pad_x * 2, th + pad_y * 2
+    img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    bg_a = int(round(145 * op))
+    fg_a = int(round(245 * op))
+    bd_a = int(round(190 * op))
+    draw.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=max(8, bh // 3), fill=(15, 23, 42, bg_a), outline=(56, 189, 248, bd_a), width=2)
+    draw.text((pad_x - bb[0], pad_y - bb[1]), clean_txt, font=font, fill=(248, 250, 252, fg_a))
+    img.save(out_png)
+    return True
+
+
+def create_title_banner_png(out_png: Path, canvas_w: int, canvas_h: int, title_text: str) -> bool:
+    """Create a clean top title/hook RGBA pill banner auto-wrapped for any video width."""
+    from PIL import Image, ImageDraw
+
+    raw = (title_text or "").strip()
+    if not raw:
+        return False
+
+    fs = max(22, min(52, int(canvas_w * (0.044 if canvas_h > canvas_w else 0.028))))
+    font = _load_studio_font(fs, bold=True)
+    dummy = Image.new("RGBA", (10, 10))
+    d_draw = ImageDraw.Draw(dummy)
+    max_text_w = int(canvas_w * 0.80)
+
+    lines: list[str] = []
+    for para in raw.splitlines():
+        words = para.split()
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip()
+            bb = d_draw.textbbox((0, 0), cand, font=font)
+            if (bb[2] - bb[0]) <= max_text_w or not cur:
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+    lines = lines[:3]
+    if not lines:
+        return False
+
+    line_boxes = [d_draw.textbbox((0, 0), ln, font=font) for ln in lines]
+    max_lw = max(bb[2] - bb[0] for bb in line_boxes)
+    line_hs = [max(fs, bb[3] - bb[1]) for bb in line_boxes]
+    gap = max(6, fs // 4)
+    tot_th = sum(line_hs) + gap * (len(lines) - 1)
+    pad_x, pad_y = max(20, fs // 2), max(12, fs // 3)
+    bw = min(int(canvas_w * 0.92), max_lw + pad_x * 2)
+    bh = tot_th + pad_y * 2
+
+    img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=max(12, bh // 4), fill=(11, 17, 32, 205), outline=(34, 211, 238, 220), width=2)
+    cy = pad_y
+    for ln, bb, lh in zip(lines, line_boxes, line_hs):
+        lw = bb[2] - bb[0]
+        draw.text(((bw - lw) / 2 - bb[0], cy - bb[1]), ln, font=font, fill=(248, 250, 252, 255))
+        cy += lh + gap
+    img.save(out_png)
+    return True
+
+
+def watermark_overlay_coords(pos: str, pad_px: int) -> str:
+    """Return FFmpeg overlay x:y expression for a corner preset."""
+    mapping = {
+        "top-left": f"{pad_px}:{pad_px}",
+        "top-right": f"W-w-{pad_px}:{pad_px}",
+        "bottom-left": f"{pad_px}:H-h-{pad_px}",
+        "bottom-right": f"W-w-{pad_px}:H-h-{pad_px}",
+    }
+    return mapping.get((pos or "top-right").strip().lower(), mapping["top-right"])
+
+
+def apply_loudnorm_filter(af: str, has_audio: bool = True) -> str:
+    """Append EBU R128 loudness normalization (-14 LUFS) ending in [aout]."""
+    ln = "loudnorm=I=-14:TP=-1.5:LRA=11"
+    if not af:
+        return f"[0:a]{ln}[aout]" if has_audio else ""
+    if "[aout]" in af:
+        return af.replace("[aout]", "[apre]") + f";[apre]{ln}[aout]"
+    return f"{af},{ln}[aout]"
+
+
 def compose_video_polish_filter(
     video: Path,
     width: int,
@@ -1038,10 +998,17 @@ def compose_video_polish_filter(
     sharpness: float | None = None,
     fade_sec: float = 0.0,
     ass_filename: str | None = None,
+    overlay_dir: Path | None = None,
+    title_banner: str = "",
+    title_sec: float = 4.0,
+    watermark_file: Path | None = None,
+    watermark_text: str = "",
+    watermark_pos: str = "top-right",
+    watermark_opacity: float = 0.75,
 ) -> tuple[str, int, int]:
-    """Chain mask -> crop -> color/sharpness -> layout(9:16) -> fade -> ASS subtitles.
+    """Chain mask -> crop -> color/sharpness -> layout(keep/16:9/9:16/1:1) -> fade -> banner/logo -> ASS.
 
-    Returns `(filter_graph, final_width, final_height)`. Note `filter_graph` ends with `[v]`
+    Returns `(filter_graph, final_width, final_height)`. `filter_graph` ends with `[v]`
     unless no video ops and no subtitles are requested (when `filter_graph` is empty).
     """
     parts: list[str] = []
@@ -1082,10 +1049,10 @@ def compose_video_polish_filter(
         parts.append(f"{cur_pad}{','.join(color_ops)}[vcol]")
         cur_pad = "[vcol]"
 
-    # 3. Framing / Layout (optional 9:16 vertical TikTok/Shorts canvas)
+    # 3. Framing / Layout (16:9 horizontal, 9:16 vertical, or 1:1 square with blurred fill)
     lay = (layout or "keep").strip().lower()
-    if lay in ("9x16", "9:16", "vertical"):
-        tw, th = 1080, 1920
+    if lay in LAYOUT_DIMS:
+        tw, th = LAYOUT_DIMS[lay]
         parts.append(
             f"{cur_pad}split=2[lbg][lfg];"
             f"[lbg]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=24:2,eq=brightness=-0.10[lbg2];"
@@ -1095,16 +1062,32 @@ def compose_video_polish_filter(
         cur_pad = "[vlay]"
         cur_w, cur_h = tw, th
 
-    # 4. Fade-in / fade-out + ASS subtitles burned last at final canvas size
-    tail_ops: list[str] = []
+    # 4. Fade-in / fade-out
     fsec = max(0.0, min(2.0, float(fade_sec or 0.0)))
     if fsec > 0.05 and dur_s > fsec * 2.2:
-        tail_ops.append(f"fade=t=in:st=0:d={fsec:.2f}")
-        tail_ops.append(f"fade=t=out:st={dur_s - fsec:.2f}:d={fsec:.2f}")
+        parts.append(f"{cur_pad}fade=t=in:st=0:d={fsec:.2f},fade=t=out:st={dur_s - fsec:.2f}:d={fsec:.2f}[vfade]")
+        cur_pad = "[vfade]"
+
+    # 5. Optional top title banner & corner logo/watermark PNG overlays
+    if overlay_dir is not None:
+        if (title_banner or "").strip() and create_title_banner_png(overlay_dir / "banner.png", cur_w, cur_h, title_banner):
+            t_sec = max(0.0, float(title_sec or 0.0))
+            en = f":enable='between(t,0,{t_sec:.2f})'" if t_sec > 0.1 else ""
+            top_y = max(14, int(cur_h * 0.035))
+            parts.append(f"movie=banner.png[vban_img];{cur_pad}[vban_img]overlay=(W-w)/2:{top_y}{en}[vban]")
+            cur_pad = "[vban]"
+
+        if ((watermark_file and Path(watermark_file).is_file()) or (watermark_text or "").strip()) and create_watermark_png(
+            overlay_dir / "wm.png", cur_w, cur_h, watermark_file, watermark_text, watermark_opacity
+        ):
+            pad_px = max(16, int(min(cur_w, cur_h) * 0.025))
+            xy = watermark_overlay_coords(watermark_pos, pad_px)
+            parts.append(f"movie=wm.png[vwm_img];{cur_pad}[vwm_img]overlay={xy}[vwm]")
+            cur_pad = "[vwm]"
+
+    # 6. ASS subtitles burned last at final canvas size
     if ass_filename:
-        tail_ops.append(f"ass={ass_filename}")
-    if tail_ops:
-        parts.append(f"{cur_pad}{','.join(tail_ops)}[v]")
+        parts.append(f"{cur_pad}ass={ass_filename}[v]")
         cur_pad = "[v]"
     elif parts:
         parts[-1] = re.sub(r"\[[^\]]+\]$", "[v]", parts[-1])
@@ -1114,7 +1097,7 @@ def compose_video_polish_filter(
 
 
 def add_video_polish_args(ap) -> None:
-    """Register shared color, crop, framing layout, fade, and keyframe CLI flags."""
+    """Register shared color, crop, framing layout, banner/logo, loudnorm, fade, and keyframe CLI flags."""
     ap.add_argument("--color-preset", default="none", choices=list(COLOR_PRESETS.keys()), help="Color grading preset")
     ap.add_argument("--brightness", type=float, default=None, help="Brightness override (-0.5..0.5)")
     ap.add_argument("--contrast", type=float, default=None, help="Contrast override (0.5..2.0)")
@@ -1122,6 +1105,36 @@ def add_video_polish_args(ap) -> None:
     ap.add_argument("--sharpness", type=float, default=None, help="Unsharp strength (0.0..1.5)")
     ap.add_argument("--auto-crop", action="store_true", help="Auto-crop black letterbox/pillarbox bars")
     ap.add_argument("--crop-pct", type=float, default=0.0, help="Trim edge percentage per side (0..15)")
-    ap.add_argument("--layout", default="keep", choices=["keep", "9x16"], help="Output frame layout")
+    ap.add_argument("--layout", default="keep", choices=["keep", "16x9", "9x16", "1x1"], help="Output frame layout")
     ap.add_argument("--fade-sec", type=float, default=0.0, help="Video fade-in/out duration (seconds)")
     ap.add_argument("--keyframe-sec", type=float, default=0.0, help="Force GOP keyframe interval in seconds (e.g. 2.0)")
+    ap.add_argument("--title-banner", default="", help="Optional top title banner text")
+    ap.add_argument("--title-sec", type=float, default=4.0, help="Seconds to show title banner (0 = full video)")
+    ap.add_argument("--watermark-file", default=None, help="Optional corner logo PNG/JPG path")
+    ap.add_argument("--watermark-text", default="", help="Optional corner channel watermark text (used if no file)")
+    ap.add_argument("--watermark-pos", default="top-right", choices=["top-left", "top-right", "bottom-left", "bottom-right"])
+    ap.add_argument("--watermark-opacity", type=float, default=0.75, help="Watermark opacity (0.1..1.0)")
+    ap.add_argument("--loudnorm", action="store_true", help="Normalize output audio loudness to -14 LUFS")
+
+
+def polish_kwargs_from_args(args, overlay_dir: Path | None = None) -> dict:
+    """Extract keyword arguments for `compose_video_polish_filter` from parsed CLI args."""
+    wm_file = Path(args.watermark_file).resolve() if getattr(args, "watermark_file", None) else None
+    return {
+        "auto_crop": bool(getattr(args, "auto_crop", False)),
+        "crop_pct": float(getattr(args, "crop_pct", 0.0) or 0.0),
+        "layout": getattr(args, "layout", "keep") or "keep",
+        "color_preset": getattr(args, "color_preset", "none") or "none",
+        "brightness": getattr(args, "brightness", None),
+        "contrast": getattr(args, "contrast", None),
+        "saturation": getattr(args, "saturation", None),
+        "sharpness": getattr(args, "sharpness", None),
+        "fade_sec": float(getattr(args, "fade_sec", 0.0) or 0.0),
+        "overlay_dir": overlay_dir,
+        "title_banner": getattr(args, "title_banner", "") or "",
+        "title_sec": float(getattr(args, "title_sec", 4.0) or 0.0),
+        "watermark_file": wm_file,
+        "watermark_text": getattr(args, "watermark_text", "") or "",
+        "watermark_pos": getattr(args, "watermark_pos", "top-right") or "top-right",
+        "watermark_opacity": float(getattr(args, "watermark_opacity", 0.75) or 0.75),
+    }

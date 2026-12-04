@@ -17,6 +17,7 @@ from common import (
     SrtEntry,
     add_video_polish_args,
     append_intro_outro_filter,
+    apply_loudnorm_filter,
     build_ass,
     build_custom_bgm_filter,
     compose_video_polish_filter,
@@ -26,6 +27,7 @@ from common import (
     ffmpeg_exe,
     metadata_ffmpeg_args,
     parse_srt,
+    polish_kwargs_from_args,
     probe_fps,
     probe_video,
     resolve_bumper_path,
@@ -265,12 +267,15 @@ def main() -> None:
             if args.audio_only:
                 emit_progress(78, f"Đang xuất file audio ({out.suffix.lower() or '.mp3'})...")
                 ext = out.suffix.lower()
-                if ext == ".wav":
+                ln_args = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"] if args.loudnorm else []
+                if ext == ".wav" and not ln_args:
                     shutil.copy2(str(dub_wav), str(tmp_out))
+                elif ext == ".wav":
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *ln_args, "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(tmp_out)], check=True)
                 elif ext == ".m4a":
-                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *meta_args, "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(tmp_out)], check=True)
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *ln_args, *meta_args, "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(tmp_out)], check=True)
                 else:
-                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *meta_args, "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_out)], check=True)
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *ln_args, *meta_args, "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_out)], check=True)
                 os.replace(str(tmp_out), str(out))
                 emit_progress(100, "Xuất Audio Lồng Tiếng hoàn tất")
                 print("Rendered dubbed audio:", out, flush=True)
@@ -298,6 +303,8 @@ def main() -> None:
                     "[0:a][sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[ducked];"
                     "[ducked][vox]amix=inputs=2:duration=first:normalize=0[aout]"
                 )
+            if args.loudnorm:
+                af = apply_loudnorm_filter(af, has_audio=True)
 
             emit_progress(52, "Đang render video & trộn âm thanh...")
             main_fps = probe_fps(video)
@@ -322,16 +329,8 @@ def main() -> None:
                 height,
                 dur_s,
                 mask_filter=mask_vf,
-                auto_crop=args.auto_crop,
-                crop_pct=args.crop_pct,
-                layout=args.layout,
-                color_preset=args.color_preset,
-                brightness=args.brightness,
-                contrast=args.contrast,
-                saturation=args.saturation,
-                sharpness=args.sharpness,
-                fade_sec=args.fade_sec,
                 ass_filename="sub.ass" if args.with_sub else None,
+                **polish_kwargs_from_args(args, overlay_dir=tmp_dir),
             )
             if args.with_sub:
                 (tmp_dir / "sub.ass").write_text(build_ass(entries, final_w, final_h), encoding="utf-8")

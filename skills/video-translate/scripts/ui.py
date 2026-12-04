@@ -60,6 +60,7 @@ PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
 GEMINI_CHECK_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, bool, str]] = {}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 OUT_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a"}
 
 
@@ -1004,8 +1005,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <div class="form-3" style="align-items:end;">
                 <label>Khung hình (Layout)
                   <select id="layoutMode">
-                    <option value="keep">Giữ nguyên gốc</option>
-                    <option value="9x16">Đóng khung dọc 9:16 (Nền mờ)</option>
+                    <option value="keep">Giữ nguyên tỉ lệ gốc</option>
+                    <option value="16x9">Ngang 16:9 (1920×1080)</option>
+                    <option value="9x16">Dọc 9:16 (1080×1920)</option>
+                    <option value="1x1">Vuông 1:1 (1080×1080)</option>
                   </select>
                 </label>
                 <label>Cắt viền 4 cạnh (%)
@@ -1013,7 +1016,42 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 </label>
                 <label class="inline-check" style="padding-bottom:6px;"><input type="checkbox" id="autoCrop" /> Tự cắt viền đen</label>
               </div>
-              <div class="form-3" style="align-items:end;">
+              <div class="form-2" style="align-items:end;">
+                <label>Tiêu đề / Hook trên đầu video (tuỳ chọn)
+                  <input type="text" id="titleBanner" placeholder="VD: Tập 01 · Mở đầu..." />
+                </label>
+                <label>Hiện tiêu đề (giây đầu, 0 = cả video)
+                  <input type="number" id="titleSec" value="4.0" min="0" max="120" step="0.5" />
+                </label>
+              </div>
+              <div class="form-4" style="align-items:end;">
+                <label>Logo / Watermark
+                  <div style="display:flex;gap:4px;">
+                    <select id="watermarkMode" style="flex:1;">
+                      <option value="none">Không gắn</option>
+                      <option value="text">Chữ tên kênh</option>
+                      <option id="optLogoCustom" value="custom">Ảnh PNG riêng</option>
+                    </select>
+                    <input type="file" id="logoFileInput" accept="image/*" style="display:none" onchange="uploadStudioAsset('logo', this)" />
+                    <button class="secondary" type="button" onclick="document.getElementById('logoFileInput').click()" title="Tải ảnh logo PNG/JPG">Chọn</button>
+                  </div>
+                </label>
+                <label>Chữ watermark
+                  <input type="text" id="watermarkText" placeholder="Tên kênh..." />
+                </label>
+                <label>Vị trí góc
+                  <select id="watermarkPos">
+                    <option value="top-right">Trên phải</option>
+                    <option value="top-left">Trên trái</option>
+                    <option value="bottom-right">Dưới phải</option>
+                    <option value="bottom-left">Dưới trái</option>
+                  </select>
+                </label>
+                <label>Độ mờ (0.1–1)
+                  <input type="number" id="watermarkOpacity" value="0.75" min="0.1" max="1.0" step="0.05" />
+                </label>
+              </div>
+              <div class="form-4" style="align-items:end;">
                 <label>Bộ lọc màu
                   <select id="colorPreset" onchange="applyColorPreset()">
                     <option value="none">Gốc (Không chỉnh)</option>
@@ -1031,9 +1069,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
                     <option value="4">Mỗi 4 giây</option>
                   </select>
                 </label>
-                <label>Fade đầu/cuối (giây)
+                <label>Fade đầu/cuối (s)
                   <input type="number" id="fadeSec" value="0" min="0" max="2.0" step="0.1" />
                 </label>
+                <label class="inline-check" style="padding-bottom:6px;" title="Chuẩn hóa độ lớn âm thanh EBU R128 (-14 LUFS)"><input type="checkbox" id="loudnorm" /> Chuẩn -14 LUFS</label>
               </div>
               <div class="form-4">
                 <label>Sáng
@@ -1518,7 +1557,14 @@ function collectExportOpts() {
     saturation: parseFloat(document.getElementById('colSaturation').value || '1'),
     sharpness: parseFloat(document.getElementById('colSharpness').value || '0'),
     keyframeSec: parseFloat(document.getElementById('keyframeSec').value || '0'),
-    fadeSec: parseFloat(document.getElementById('fadeSec').value || '0')
+    fadeSec: parseFloat(document.getElementById('fadeSec').value || '0'),
+    titleBanner: document.getElementById('titleBanner').value.trim(),
+    titleSec: parseFloat(document.getElementById('titleSec').value || '4.0'),
+    watermarkMode: document.getElementById('watermarkMode').value,
+    watermarkText: document.getElementById('watermarkText').value.trim(),
+    watermarkPos: document.getElementById('watermarkPos').value,
+    watermarkOpacity: parseFloat(document.getElementById('watermarkOpacity').value || '0.75'),
+    loudnorm: document.getElementById('loudnorm').checked
   };
 }
 
@@ -1561,6 +1607,9 @@ async function uploadStudioAsset(kind, inputEl) {
     } else if (kind === 'bgm') {
       document.getElementById('bgmMode').value = 'custom';
       localStorage.setItem('vt_bgm_mode', 'custom');
+    } else if (kind === 'logo') {
+      document.getElementById('watermarkMode').value = 'custom';
+      localStorage.setItem('vt_wm_mode', 'custom');
     }
     alert('Đã tải ' + kind.toUpperCase() + ': ' + data.filename);
   } finally {
@@ -1785,6 +1834,7 @@ setInterval(async () => {
       document.getElementById('optIntroCustom').textContent = ca.intro ? ('File riêng (' + ca.intro + ')') : 'File riêng (chưa tải)';
       document.getElementById('optOutroCustom').textContent = ca.outro ? ('File riêng (' + ca.outro + ')') : 'File riêng (chưa tải)';
       document.getElementById('optBgmCustom').textContent = ca.bgm ? ('File riêng (' + ca.bgm + ')') : 'File riêng (chưa tải)';
+      document.getElementById('optLogoCustom').textContent = ca.logo ? ('Ảnh (' + ca.logo + ')') : 'Ảnh PNG (chưa tải)';
     }
 
     syncProjectsDropdown(st.projects || [], st.project || '');
@@ -1866,6 +1916,8 @@ try {
   restoreSel('layoutMode', 'vt_layout_mode');
   restoreSel('colorPreset', 'vt_color_preset');
   restoreSel('keyframeSec', 'vt_keyframe_sec');
+  restoreSel('watermarkMode', 'vt_wm_mode');
+  restoreSel('watermarkPos', 'vt_wm_pos');
   const bindVal = (id, key, isCheck = false) => {
     const el = document.getElementById(id);
     const saved = localStorage.getItem(key);
@@ -1881,6 +1933,10 @@ try {
   bindVal('cropPct', 'vt_crop_pct');
   bindVal('autoCrop', 'vt_auto_crop', true);
   bindVal('fadeSec', 'vt_fade_sec');
+  bindVal('titleSec', 'vt_title_sec');
+  bindVal('watermarkText', 'vt_wm_text');
+  bindVal('watermarkOpacity', 'vt_wm_opacity');
+  bindVal('loudnorm', 'vt_loudnorm', true);
   bindVal('colBrightness', 'vt_col_b');
   bindVal('colContrast', 'vt_col_c');
   bindVal('colSaturation', 'vt_col_s');
@@ -1915,7 +1971,7 @@ def make_handler(workdir: Path):
 
     def get_studio_asset_names() -> dict[str, str]:
         out_names: dict[str, str] = {}
-        for kind in ("intro", "outro", "bgm"):
+        for kind in ("intro", "outro", "bgm", "logo"):
             p = find_studio_asset(kind)
             label = ""
             if p:
@@ -2256,13 +2312,13 @@ def make_handler(workdir: Path):
             if parsed.path == "/api/upload_asset":
                 qs = urllib.parse.parse_qs(parsed.query)
                 kind = (qs.get("kind", [""])[0] or "").strip().lower()
-                if kind not in ("intro", "outro", "bgm"):
+                if kind not in ("intro", "outro", "bgm", "logo"):
                     self._send_json({"ok": False, "error": "Loại tài nguyên không hợp lệ."}, status=400)
                     return
                 fname = urllib.parse.unquote(self.headers.get("X-Filename", f"{kind}.bin"))
                 orig_name = Path(fname).name or f"{kind}.bin"
                 ext = Path(orig_name).suffix.lower()
-                allowed = AUDIO_EXTS if kind == "bgm" else VIDEO_EXTS
+                allowed = AUDIO_EXTS if kind == "bgm" else (IMAGE_EXTS if kind == "logo" else VIDEO_EXTS)
                 if ext not in allowed:
                     self._send_json({"ok": False, "error": f"Định dạng {ext or '(trống)'} không được hỗ trợ cho {kind}."}, status=400)
                     return
@@ -2487,6 +2543,25 @@ def make_handler(workdir: Path):
                             flags += ["--layout", cfg["layout"].strip()]
                         if (cfg.get("colorPreset") or "").strip():
                             flags += ["--color-preset", cfg["colorPreset"].strip()]
+                        if (cfg.get("titleBanner") or "").strip():
+                            flags += ["--title-banner", cfg["titleBanner"].strip()]
+                            if cfg.get("titleSec") is not None:
+                                flags += ["--title-sec", str(cfg["titleSec"])]
+                        wm_mode = (cfg.get("watermarkMode") or "none").strip().lower()
+                        if wm_mode == "custom":
+                            logo_p = find_studio_asset("logo")
+                            if not logo_p:
+                                return False, "Chưa tải ảnh Logo riêng! Hãy bấm 'Chọn' hoặc chọn 'Chữ tên kênh'.", []
+                            flags += ["--watermark-file", str(logo_p)]
+                        elif wm_mode == "text" and (cfg.get("watermarkText") or "").strip():
+                            flags += ["--watermark-text", cfg["watermarkText"].strip()]
+                        if wm_mode in ("custom", "text"):
+                            if (cfg.get("watermarkPos") or "").strip():
+                                flags += ["--watermark-pos", cfg["watermarkPos"].strip()]
+                            if cfg.get("watermarkOpacity") is not None:
+                                flags += ["--watermark-opacity", str(cfg["watermarkOpacity"])]
+                    if cfg.get("loudnorm"):
+                        flags.append("--loudnorm")
                     if cfg.get("cleanMetadata"):
                         flags.append("--clean-metadata")
                     if (cfg.get("metaTitle") or "").strip():

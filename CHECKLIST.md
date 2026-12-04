@@ -43,8 +43,8 @@ Khi về nhà mở repo lên, chỉ cần chọn từng mục `[ ]` bên dưới
 
 - [x] **Làm mềm 4 viền vùng Blur (`Feathered Mask`)**
   - Thay viền cắt hình chữ nhật sắc cạnh của `boxblur` bằng alpha gradient mờ dần 4 cạnh trong FFmpeg để che chữ gốc tự nhiên hơn trên nền cảnh đẹp.
-- [ ] **Thanh tiêu đề Hook & Đóng khung 9:16 tự động**
-  - Tùy chọn chuyển video ngang 16:9 thành 9:16 + tự nhờ Gemini viết dòng **Hook 3–6 chữ** đặt ở top 15% khung hình (để xuất ra là up thẳng TikTok / Reels / Shorts).
+- [x] **Đóng khung đa tỉ lệ (`16:9` / `9:16` / `1:1` / Gốc) + Tiêu đề mở đầu + Logo/Watermark + `loudnorm`**
+  - Tùy chọn giữ nguyên tỉ lệ gốc hoặc đóng khung chuẩn `16:9` (`1920×1080`), `9:16` (`1080×1920`), `1:1` (`1080×1080`), chèn tiêu đề đầu video (ẩn sau N giây hoặc suốt video), gắn Logo PNG / chữ tên kênh ở 4 góc, ghép Intro/Outro demo, thay BGM, xóa metadata và chuẩn hóa `-14 LUFS`.
 
 ---
 

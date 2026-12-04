@@ -11,6 +11,7 @@ from pathlib import Path
 from common import (
     add_video_polish_args,
     append_intro_outro_filter,
+    apply_loudnorm_filter,
     build_ass,
     build_custom_bgm_filter,
     compose_video_polish_filter,
@@ -20,6 +21,7 @@ from common import (
     metadata_ffmpeg_args,
     parse_mask_box,
     parse_srt,
+    polish_kwargs_from_args,
     probe_fps,
     probe_video,
     resolve_bumper_path,
@@ -195,16 +197,8 @@ def main() -> None:
             height,
             dur_s,
             mask_filter=mask_vf,
-            auto_crop=args.auto_crop,
-            crop_pct=args.crop_pct,
-            layout=args.layout,
-            color_preset=args.color_preset,
-            brightness=args.brightness,
-            contrast=args.contrast,
-            saturation=args.saturation,
-            sharpness=args.sharpness,
-            fade_sec=args.fade_sec,
             ass_filename="sub.ass",
+            **polish_kwargs_from_args(args, overlay_dir=tmp_dir),
         )
         ass_text = build_ass(entries, final_w, final_h, args.font, args.font_size, args.margin_v)
         (tmp_dir / "sub.ass").write_text(ass_text, encoding="utf-8")
@@ -224,6 +218,8 @@ def main() -> None:
                 cmd_prefix += ["-stream_loop", "-1", "-i", str(bgm_path)]
                 af = build_custom_bgm_filter(1, dur_s, args.bgm_volume, voice_pad=None, out_pad="[aout]")
                 next_idx = 2
+        if args.loudnorm and (af or has_audio):
+            af = apply_loudnorm_filter(af, has_audio=has_audio)
 
         total_dur_s = dur_s
         if intro_path or outro_path:
