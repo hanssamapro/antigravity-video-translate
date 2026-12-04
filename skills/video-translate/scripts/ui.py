@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight zero-dependency local Web UI for video-translate (Python stdlib + HTML5)."""
 import argparse
+import hashlib
 import http.server
 import json
 import mimetypes
@@ -56,6 +57,16 @@ JOB_STATE = {
     "exit_code": None,
     "steps": empty_steps(),
 }
+BATCH_STATE: dict = {
+    "running": False,
+    "stop_requested": False,
+    "total": 0,
+    "done": 0,
+    "failed": 0,
+    "current_id": "",
+    "items": [],
+}
+_BATCH_COUNTER = 0
 PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
 GEMINI_CHECK_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, bool, str]] = {}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
@@ -451,19 +462,16 @@ def append_log(line: str, step_key: str | None = None) -> None:
                 JOB_STATE["steps"][step_key]["logs"] = slogs[-120:]
 
 
-def run_pipeline(steps_spec: list[dict], reset_all: bool = False) -> bool:
-    """Execute one or multiple pipeline steps sequentially while updating per-step and overall state."""
-    if not steps_spec:
-        return False
+def _run_steps_sync(
+    steps_spec: list[dict],
+    overall_name: str,
+    reset_all: bool = False,
+) -> tuple[int, str]:
+    """Run step commands synchronously updating JOB_STATE; caller owns JOB_STATE['running']."""
     total = len(steps_spec)
     first_name = steps_spec[0].get("job_name", "Đang xử lý")
-    overall_name = f"Chạy tự động ({total} bước)" if total > 1 else first_name
-
+    now = time.time()
     with STATE_LOCK:
-        if JOB_STATE["running"]:
-            return False
-        now = time.time()
-        JOB_STATE["running"] = True
         JOB_STATE["state"] = "running"
         JOB_STATE["job_name"] = overall_name
         JOB_STATE["active_step"] = steps_spec[0]["step_key"]
@@ -479,102 +487,121 @@ def run_pipeline(steps_spec: list[dict], reset_all: bool = False) -> bool:
             for sp in steps_spec:
                 JOB_STATE["steps"][sp["step_key"]] = empty_step()
 
-    def worker() -> None:
-        final_code = 0
-        last_out = ""
+    final_code = 0
+    last_out = ""
+    for idx, sp in enumerate(steps_spec):
+        step_key = sp["step_key"]
+        step_name = sp.get("job_name", step_key)
+        cmd = sp["cmd"]
+        extra_env = sp.get("extra_env") or {}
+        step_start = time.time()
+
+        with STATE_LOCK:
+            JOB_STATE["active_step"] = step_key
+            st = JOB_STATE["steps"][step_key]
+            st["state"] = "running"
+            st["progress"] = 2
+            st["stage_text"] = "Đang khởi chạy..."
+            st["started_at"] = step_start
+            st["elapsed_s"] = 0.0
+            st["logs"] = [f"$ {' '.join(cmd)}"]
+            JOB_STATE["logs"].append(f"\n=== [{idx + 1}/{total}] {step_name} ===" if total > 1 else f"$ {' '.join(cmd)}")
+            if total > 1:
+                JOB_STATE["logs"].append(f"$ {' '.join(cmd)}")
+            JOB_STATE["stage_text"] = f"Bước {idx + 1}/{total}: {step_name}" if total > 1 else "Đang khởi chạy..."
+
+        code = -1
         try:
-            for idx, sp in enumerate(steps_spec):
-                step_key = sp["step_key"]
-                step_name = sp.get("job_name", step_key)
-                cmd = sp["cmd"]
-                extra_env = sp.get("extra_env") or {}
-                step_start = time.time()
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            env.update(extra_env)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stripped = line.strip()
+                m = PROGRESS_RE.match(stripped)
+                if m:
+                    pct = max(0, min(100, int(m.group(1))))
+                    txt = m.group(2).strip()
+                    with STATE_LOCK:
+                        st = JOB_STATE["steps"][step_key]
+                        st["progress"] = pct
+                        if txt:
+                            st["stage_text"] = txt
+                        overall_pct = int(((idx + (pct / 100.0)) / total) * 100)
+                        JOB_STATE["progress"] = max(1, min(99, overall_pct))
+                        if txt:
+                            JOB_STATE["stage_text"] = f"Bước {idx + 1}/{total}: {txt}" if total > 1 else txt
+                    continue
+                append_log(line, step_key=step_key)
+            code = proc.wait()
+        except Exception as exc:
+            append_log(f"ERROR: {exc}", step_key=step_key)
 
-                with STATE_LOCK:
-                    JOB_STATE["active_step"] = step_key
-                    st = JOB_STATE["steps"][step_key]
-                    st["state"] = "running"
-                    st["progress"] = 2
-                    st["stage_text"] = "Đang khởi chạy..."
-                    st["started_at"] = step_start
-                    st["elapsed_s"] = 0.0
-                    st["logs"] = [f"$ {' '.join(cmd)}"]
-                    JOB_STATE["logs"].append(f"\n=== [{idx + 1}/{total}] {step_name} ===" if total > 1 else f"$ {' '.join(cmd)}")
-                    if total > 1:
-                        JOB_STATE["logs"].append(f"$ {' '.join(cmd)}")
-                    JOB_STATE["stage_text"] = f"Bước {idx + 1}/{total}: {step_name}" if total > 1 else "Đang khởi chạy..."
+        step_elapsed = round(max(0.0, time.time() - step_start), 1)
+        with STATE_LOCK:
+            st = JOB_STATE["steps"][step_key]
+            st["elapsed_s"] = step_elapsed
+            if code == 0:
+                st["state"] = "done"
+                st["progress"] = 100
+                st["stage_text"] = "Hoàn thành ✓"
+                if step_key in ("transcribe", "translate"):
+                    JOB_STATE["srt_ts"] = time.time()
+                if sp.get("output_path"):
+                    last_out = sp["output_path"]
+            else:
+                st["state"] = "error"
+                st["stage_text"] = f"Lỗi (code {code}) ✗"
+                final_code = code
+                break
 
-                code = -1
-                try:
-                    env = os.environ.copy()
-                    env["PYTHONUNBUFFERED"] = "1"
-                    env["PYTHONIOENCODING"] = "utf-8"
-                    env["PYTHONUTF8"] = "1"
-                    env.update(extra_env)
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        env=env,
-                    )
-                    assert proc.stdout is not None
-                    for line in proc.stdout:
-                        stripped = line.strip()
-                        m = PROGRESS_RE.match(stripped)
-                        if m:
-                            pct = max(0, min(100, int(m.group(1))))
-                            txt = m.group(2).strip()
-                            with STATE_LOCK:
-                                st = JOB_STATE["steps"][step_key]
-                                st["progress"] = pct
-                                if txt:
-                                    st["stage_text"] = txt
-                                overall_pct = int(((idx + (pct / 100.0)) / total) * 100)
-                                JOB_STATE["progress"] = max(1, min(99, overall_pct))
-                                if txt:
-                                    JOB_STATE["stage_text"] = f"Bước {idx + 1}/{total}: {txt}" if total > 1 else txt
-                            continue
-                        append_log(line, step_key=step_key)
-                    code = proc.wait()
-                except Exception as exc:
-                    append_log(f"ERROR: {exc}", step_key=step_key)
+    with STATE_LOCK:
+        JOB_STATE["active_step"] = ""
+        JOB_STATE["exit_code"] = final_code
+        JOB_STATE["elapsed_s"] = round(max(0.0, time.time() - float(JOB_STATE["started_at"] or time.time())), 1)
+        if final_code == 0:
+            JOB_STATE["state"] = "done"
+            JOB_STATE["progress"] = 100
+            JOB_STATE["stage_text"] = f"{overall_name}: Hoàn thành ✓"
+            if last_out:
+                JOB_STATE["last_output"] = last_out
+                JOB_STATE["last_output_ts"] = time.time()
+        else:
+            JOB_STATE["state"] = "error"
+            JOB_STATE["stage_text"] = f"{overall_name}: Lỗi (code {final_code}) ✗"
+    return final_code, last_out
 
-                step_elapsed = round(max(0.0, time.time() - step_start), 1)
-                with STATE_LOCK:
-                    st = JOB_STATE["steps"][step_key]
-                    st["elapsed_s"] = step_elapsed
-                    if code == 0:
-                        st["state"] = "done"
-                        st["progress"] = 100
-                        st["stage_text"] = "Hoàn thành ✓"
-                        if step_key in ("transcribe", "translate"):
-                            JOB_STATE["srt_ts"] = time.time()
-                        if sp.get("output_path"):
-                            last_out = sp["output_path"]
-                    else:
-                        st["state"] = "error"
-                        st["stage_text"] = f"Lỗi (code {code}) ✗"
-                        final_code = code
-                        break
+
+def run_pipeline(steps_spec: list[dict], reset_all: bool = False) -> bool:
+    """Execute one or multiple pipeline steps sequentially while updating per-step and overall state."""
+    if not steps_spec:
+        return False
+    total = len(steps_spec)
+    first_name = steps_spec[0].get("job_name", "Đang xử lý")
+    overall_name = f"Chạy tự động ({total} bước)" if total > 1 else first_name
+
+    with STATE_LOCK:
+        if JOB_STATE["running"]:
+            return False
+        JOB_STATE["running"] = True
+
+    def worker() -> None:
+        try:
+            _run_steps_sync(steps_spec, overall_name, reset_all=reset_all)
         finally:
             with STATE_LOCK:
                 JOB_STATE["running"] = False
-                JOB_STATE["active_step"] = ""
-                JOB_STATE["exit_code"] = final_code
-                JOB_STATE["elapsed_s"] = round(max(0.0, time.time() - float(JOB_STATE["started_at"] or time.time())), 1)
-                if final_code == 0:
-                    JOB_STATE["state"] = "done"
-                    JOB_STATE["progress"] = 100
-                    JOB_STATE["stage_text"] = f"{overall_name}: Hoàn thành ✓"
-                    if last_out:
-                        JOB_STATE["last_output"] = last_out
-                        JOB_STATE["last_output_ts"] = time.time()
-                else:
-                    JOB_STATE["state"] = "error"
-                    JOB_STATE["stage_text"] = f"{overall_name}: Lỗi (code {final_code}) ✗"
 
     threading.Thread(target=worker, daemon=True).start()
     return True
@@ -705,6 +732,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .step-monitor.done .step-fill { background: linear-gradient(90deg, #16a34a, #4ade80); }
   .step-monitor.error .step-fill { background: #ef4444; }
   .step-log { background: #030712; color: #cbd5e1; border: 1px solid rgba(51, 65, 85, 0.55); border-radius: 5px; padding: 5px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.38; height: 48px; overflow-y: auto; margin: 0; white-space: pre-wrap; }
+  .batch-box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; }
+  .batch-scroll { max-height: 185px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--subpanel); margin-top: 8px; }
+  .batch-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .batch-table th, .batch-table td { padding: 6px 8px; border-bottom: 1px solid rgba(51, 65, 85, 0.5); text-align: left; }
+  .batch-table th { position: sticky; top: 0; background: #0f172a; color: var(--muted); font-size: 11px; }
+  .b-badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; display: inline-block; }
+  .b-pending { background: rgba(148,163,184,0.14); color: #cbd5e1; }
+  .b-running { background: rgba(56,189,248,0.18); color: #38bdf8; }
+  .b-done { background: rgba(34,197,94,0.18); color: #4ade80; }
+  .b-error { background: rgba(239,68,68,0.18); color: #f87171; }
 
   @media (max-width: 1024px) {
     .grid { grid-template-columns: 1fr; }
@@ -727,6 +764,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <details id="batchPanel" class="batch-box">
+    <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;font-weight:700;color:#e2e8f0;user-select:none;">
+      <span>📦 Hàng đợi làm hàng loạt (Batch Queue) <span id="batchCountPill" class="pill" style="margin-left:6px;">0 video</span></span>
+      <span id="batchSummaryPill" class="pill">Chưa chạy</span>
+    </summary>
+    <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+      <div class="row" style="gap:6px;">
+        <input type="file" id="batchFileInput" accept="video/*" multiple style="display:none" onchange="uploadBatchFiles(this.files)" />
+        <button class="secondary" type="button" onclick="document.getElementById('batchFileInput').click()">Chọn nhiều file</button>
+        <button class="secondary" type="button" onclick="addActiveToBatch()">+ Video đang mở</button>
+        <button class="secondary" type="button" onclick="addAllWorkspaceToBatch()">+ Tất cả Workspace</button>
+        <button class="secondary" type="button" onclick="toggleUrlPasteBox()">+ Dán link URL</button>
+        <label class="inline-check" style="margin-left:4px;"><input type="checkbox" id="batchAutoMask" checked /> Tự khoanh sub từng video</label>
+        <select id="batchFromStep" style="width:auto;min-width:140px;">
+          <option value="transcribe" selected>Từ đầu (Tách → Dịch → Xuất)</option>
+          <option value="translate">Dịch lại &amp; Xuất</option>
+        </select>
+        <button class="run-all-btn" data-job-btn="1" type="button" onclick="startBatch()">▶ Chạy hàng loạt</button>
+        <button id="batchStopBtn" class="danger" type="button" onclick="stopBatch()" style="display:none;">⏹ Dừng sau video này</button>
+        <button class="secondary" type="button" onclick="clearBatch(true)">Dọn đã xong</button>
+        <button class="secondary" type="button" onclick="clearBatch(false)">Xóa hết</button>
+      </div>
+      <div id="batchUrlWrap" style="display:none;gap:6px;align-items:flex-end;" class="row">
+        <label style="flex:1;">Danh sách link YouTube / TikTok / Douyin / Bilibili (mỗi link 1 dòng)
+          <textarea id="batchUrlsInput" rows="2" placeholder="https://..." style="min-height:46px;"></textarea>
+        </label>
+        <button class="secondary" type="button" onclick="addBatchUrls()">Thêm link</button>
+      </div>
+      <div class="batch-scroll">
+        <table class="batch-table">
+          <thead><tr><th style="width:36px;">#</th><th style="width:34%;">Video / Link</th><th style="width:120px;">Trạng thái</th><th>Tiến trình / Kết quả</th><th style="width:110px;">Thao tác</th></tr></thead>
+          <tbody id="batchBody"><tr><td colspan="5" style="color:var(--muted);text-align:center;">Chưa có video nào trong hàng đợi.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </details>
+
   <div class="grid">
     <!-- HÀNG 1 TRÁI: VIDEO & VÙNG CHE -->
     <div class="card">
@@ -744,8 +818,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="row">
-        <label style="flex:1;min-width:200px;">Tải video mới
-          <input type="file" id="fileInput" accept="video/*" />
+        <label style="flex:1;min-width:200px;">Tải video mới (chọn 1 hoặc nhiều file)
+          <input type="file" id="fileInput" accept="video/*" multiple />
         </label>
         <button data-job-btn="1" onclick="uploadVideo()">Tải lên</button>
       </div>
@@ -1283,19 +1357,53 @@ window.addEventListener('mouseup', () => {
   redrawFrame();
 });
 
-async function uploadVideo() {
-  const f = document.getElementById('fileInput').files[0];
-  if (!f) return alert('Hãy chọn file video trước.');
+async function uploadOneVideoFile(f) {
   const res = await fetch('/api/upload', { method: 'POST', headers: { 'X-Filename': encodeURIComponent(f.name) }, body: f });
-  const data = await res.json();
-  activeProject = data.project || '';
-  document.getElementById('fileInput').value = '';
-  syncProjectsDropdown(data.projects || [], activeProject);
-  document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
-  setSourceVideo(data.video_rel || '');
-  loadSrts();
-  clearOutputPlayer();
-  detectLongestSub(true);
+  return await res.json();
+}
+
+async function uploadVideo() {
+  const input = document.getElementById('fileInput');
+  const files = Array.from(input.files || []);
+  if (!files.length) return alert('Hãy chọn file video trước.');
+  if (files.length === 1) {
+    const data = await uploadOneVideoFile(files[0]);
+    activeProject = data.project || '';
+    input.value = '';
+    syncProjectsDropdown(data.projects || [], activeProject);
+    document.getElementById('videoPathPill').textContent = data.video || 'Chưa có video';
+    setSourceVideo(data.video_rel || '');
+    loadSrts();
+    clearOutputPlayer();
+    detectLongestSub(true);
+    return;
+  }
+  await uploadBatchFiles(files);
+  input.value = '';
+}
+
+async function uploadBatchFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const pill = document.getElementById('batchSummaryPill');
+  document.getElementById('batchPanel').open = true;
+  const slugs = [];
+  for (let i = 0; i < files.length; i++) {
+    pill.textContent = 'Đang tải ' + (i + 1) + '/' + files.length + ': ' + files[i].name;
+    const data = await uploadOneVideoFile(files[i]);
+    if (data && data.project) {
+      slugs.push(data.project);
+      activeProject = data.project;
+      syncProjectsDropdown(data.projects || [], activeProject);
+      document.getElementById('videoPathPill').textContent = data.video || activeProject;
+      setSourceVideo(data.video_rel || '');
+    }
+  }
+  document.getElementById('batchFileInput').value = '';
+  if (slugs.length) {
+    await postJson('/api/batch/add', { projects: slugs });
+    loadSrts();
+  }
 }
 
 function syncProjectsDropdown(projects, cur) {
@@ -1658,13 +1766,12 @@ async function runDubAudio() {
   });
 }
 
-function runAll(fromStep = 'transcribe') {
+function collectAllSettings() {
   const b = document.getElementById('trBackend').value;
   const model = b === 'gemini'
     ? document.getElementById('geminiModel').value
     : document.getElementById('ollamaModel').value;
-  postJson('/api/run_all', {
-    fromStep,
+  return {
     outputMode: document.getElementById('runAllMode').value,
     lang: document.getElementById('srcLang').value,
     whisperModel: document.getElementById('whisperModel').value,
@@ -1682,6 +1789,109 @@ function runAll(fromStep = 'transcribe') {
     maskMode: document.getElementById('maskMode').value,
     maskBox: document.getElementById('maskBox').value,
     ...collectExportOpts()
+  };
+}
+
+function runAll(fromStep = 'transcribe') {
+  postJson('/api/run_all', { fromStep, ...collectAllSettings() });
+}
+
+function toggleUrlPasteBox() {
+  const el = document.getElementById('batchUrlWrap');
+  el.style.display = el.style.display === 'none' ? 'flex' : 'none';
+}
+
+async function addActiveToBatch() {
+  if (!activeProject) return alert('Chưa có video nào đang mở.');
+  document.getElementById('batchPanel').open = true;
+  await postJson('/api/batch/add', { projects: [activeProject] });
+}
+
+async function addAllWorkspaceToBatch() {
+  document.getElementById('batchPanel').open = true;
+  await postJson('/api/batch/add', { all_projects: true });
+}
+
+async function addBatchUrls() {
+  const raw = document.getElementById('batchUrlsInput').value || '';
+  const urls = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (!urls.length) return alert('Hãy dán ít nhất 1 link video.');
+  document.getElementById('batchPanel').open = true;
+  await postJson('/api/batch/add', { urls });
+  document.getElementById('batchUrlsInput').value = '';
+}
+
+async function removeBatchItem(id) {
+  await postJson('/api/batch/remove', { id });
+}
+
+async function clearBatch(onlyDone) {
+  await postJson('/api/batch/remove', onlyDone ? { clear_done: true } : { clear_all: true });
+}
+
+async function startBatch() {
+  document.getElementById('batchPanel').open = true;
+  await postJson('/api/batch/start', {
+    ...collectAllSettings(),
+    autoMask: document.getElementById('batchAutoMask').checked,
+    fromStep: document.getElementById('batchFromStep').value
+  });
+}
+
+async function stopBatch() {
+  await postJson('/api/batch/stop', {});
+}
+
+async function openBatchProject(slug) {
+  if (!slug) return;
+  const sel = document.getElementById('projectSelect');
+  if ([...sel.options].some(o => o.value === slug)) {
+    sel.value = slug;
+    await switchProject();
+  }
+}
+
+let lastBatchSig = '';
+function renderBatch(b) {
+  if (!b) return;
+  const items = b.items || [];
+  document.getElementById('batchCountPill').textContent = items.length + ' video';
+  const sum = document.getElementById('batchSummaryPill');
+  const stopBtn = document.getElementById('batchStopBtn');
+  if (b.running) {
+    sum.textContent = b.stop_requested ? ('Đang dừng... (' + b.done + '/' + b.total + ')') : ('Đang chạy ' + (b.done + b.failed + 1) + '/' + b.total);
+    sum.style.color = '#38bdf8';
+    stopBtn.style.display = 'inline-block';
+    document.getElementById('batchPanel').open = true;
+  } else {
+    stopBtn.style.display = 'none';
+    if (b.total > 0) {
+      sum.textContent = 'Xong ' + b.done + '/' + b.total + (b.failed ? (' · Lỗi ' + b.failed) : ' ✓');
+      sum.style.color = b.failed ? '#f59e0b' : '#4ade80';
+    } else {
+      sum.textContent = 'Chưa chạy';
+      sum.style.color = '';
+    }
+  }
+  const sig = JSON.stringify(items);
+  if (sig === lastBatchSig) return;
+  lastBatchSig = sig;
+  const tbody = document.getElementById('batchBody');
+  tbody.innerHTML = '';
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">Chưa có video nào trong hàng đợi.</td></tr>';
+    return;
+  }
+  const badgeMap = { pending: ['Chờ', 'b-pending'], running: ['Đang chạy', 'b-running'], done: ['Xong ✓', 'b-done'], error: ['Lỗi ✗', 'b-error'] };
+  items.forEach((it, idx) => {
+    const tr = document.createElement('tr');
+    const [bTxt, bCls] = badgeMap[it.status] || ['Chờ', 'b-pending'];
+    const nameHtml = (it.name || it.slug || it.url || '').replace(/</g, '&lt;');
+    const stageHtml = ((it.stage || it.error || (it.output_path ? ('Xuất: ' + it.output_path) : '')) + (it.elapsed_s ? (' (' + fmtDuration(it.elapsed_s) + ')') : '')).replace(/</g, '&lt;');
+    const openBtn = it.slug ? `<button class="secondary" type="button" onclick="openBatchProject('${it.slug.replace(/'/g, '')}')" style="padding:3px 7px;font-size:11px;">Mở</button>` : '';
+    const rmBtn = it.status !== 'running' ? `<button class="secondary" type="button" onclick="removeBatchItem('${it.id}')" style="padding:3px 7px;font-size:11px;">✕</button>` : '';
+    tr.innerHTML = `<td>${idx + 1}</td><td title="${nameHtml}" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${nameHtml}</td><td><span class="b-badge ${bCls}">${bTxt}</span></td><td style="color:var(--muted);">${stageHtml}</td><td style="display:flex;gap:4px;">${openBtn}${rmBtn}</td>`;
+    tbody.appendChild(tr);
   });
 }
 
@@ -1798,6 +2008,7 @@ setInterval(async () => {
       updateStepBox('translate', st.steps.translate);
       updateStepBox('export', st.steps.export);
     }
+    renderBatch(st.batch);
 
     const pill = document.getElementById('statusPill');
     if (state === 'running') {
@@ -2140,6 +2351,16 @@ def make_handler(workdir: Path):
                 payload["has_gemini_key"] = bool(keys)
                 payload["gemini_key_count"] = len(keys)
                 payload["custom_assets"] = get_studio_asset_names()
+                with STATE_LOCK:
+                    payload["batch"] = {
+                        "running": BATCH_STATE["running"],
+                        "stop_requested": BATCH_STATE["stop_requested"],
+                        "total": BATCH_STATE["total"],
+                        "done": BATCH_STATE["done"],
+                        "failed": BATCH_STATE["failed"],
+                        "current_id": BATCH_STATE["current_id"],
+                        "items": [dict(it) for it in BATCH_STATE["items"]],
+                    }
                 payload["projects"] = projects
                 payload["project"] = current["slug"]
                 payload["video"] = ""
@@ -2410,6 +2631,390 @@ def make_handler(workdir: Path):
                 self._send_json({"ok": ok, "message": msg, "short": short_msg, "error": "" if ok else msg}, status=200 if ok else 400)
                 return
 
+            def make_step_builders():
+                def b_transcribe(cfg: dict, proj_dir: Path, video_file: Path) -> dict:
+                    t_cmd = [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "transcribe.py"),
+                        str(video_file),
+                        "--output",
+                        str(proj_dir / "source.srt"),
+                        "--model",
+                        cfg.get("whisperModel") or cfg.get("model", "small"),
+                        "--device",
+                        cfg.get("device", "auto"),
+                    ]
+                    lang = (cfg.get("lang") if "lang" in cfg else cfg.get("src")) or ""
+                    if lang:
+                        t_cmd += ["--lang", lang]
+                    if cfg.get("separateVocals"):
+                        t_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
+                    return {"step_key": "transcribe", "job_name": "Tách thoại (Whisper)", "cmd": t_cmd}
+
+                def b_translate(cfg: dict, proj_dir: Path, skip_src_check: bool = False) -> tuple[bool, str, dict | None]:
+                    src_srt = proj_dir / "source.srt"
+                    if not skip_src_check and not src_srt.exists():
+                        return False, "Chưa có file thoại gốc (source.srt)! Hãy bấm 'Tách thoại' trước.", None
+                    backend = (cfg.get("backend") or "gemini").strip()
+                    model = (cfg.get("model") or ("gemini-3.5-flash-lite" if backend == "gemini" else "qwen2.5:7b")).strip()
+                    genre = cfg.get("genre", "auto")
+                    custom_prompt = (cfg.get("customPrompt") or "").strip()
+                    tr_cmd = [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "translate_srt.py"),
+                        str(src_srt),
+                        "--output",
+                        str(proj_dir / "vi.srt"),
+                        "--backend",
+                        backend,
+                        "--model",
+                        model,
+                        "--genre",
+                        genre,
+                    ]
+                    if custom_prompt:
+                        tr_cmd += ["--custom-prompt", custom_prompt]
+                    if cfg.get("src"):
+                        tr_cmd += ["--src", "zh-CN" if cfg["src"] == "zh" else cfg["src"]]
+                    rate_str = str(cfg.get("rate") or "").strip().rstrip("%")
+                    if rate_str and re.fullmatch(r"[+-]?\d+", rate_str):
+                        tr_cmd += ["--base-rate-pct", rate_str]
+                    extra_env: dict[str, str] = {}
+                    if backend == "gemini":
+                        keys = resolve_gemini_keys(cfg.get("apiKey") or "")
+                        ok_k, msg_k = check_gemini_cached(keys, model)
+                        if not ok_k:
+                            return False, msg_k, None
+                        extra_env["GEMINI_API_KEYS"] = ",".join(keys)
+                        extra_env["GEMINI_API_KEY"] = keys[0]
+                    return True, "OK", {"step_key": "translate", "job_name": f"Dịch phụ đề ({backend})", "cmd": tr_cmd, "extra_env": extra_env}
+
+                def b_export(mode: str, cfg: dict, proj_dir: Path, video_file: Path | None, skip_srt_check: bool = False) -> tuple[bool, str, dict | None]:
+                    if skip_srt_check:
+                        srt_file = proj_dir / "vi.srt"
+                    else:
+                        ok_r, msg_r, srt_file = validate_before_render(cfg, proj_dir)
+                        if not ok_r or srt_file is None:
+                            return False, msg_r, None
+                    raw_rate = (cfg.get("rate") or "").strip() or "+0%"
+
+                    def resolve_post_flags(for_audio_only: bool = False) -> tuple[bool, str, list[str]]:
+                        flags: list[str] = []
+                        if not for_audio_only:
+                            for kind, cli_flag in (("intro", "--intro"), ("outro", "--outro")):
+                                mode_val = (cfg.get(f"{kind}Mode") or "none").strip().lower()
+                                if mode_val == "demo":
+                                    flags += [cli_flag, "demo"]
+                                elif mode_val == "custom":
+                                    apath = find_studio_asset(kind)
+                                    if not apath:
+                                        return False, f"Chưa tải file {kind.upper()} riêng! Hãy bấm nút 'Chọn' hoặc chuyển sang 'Demo Studio'.", []
+                                    flags += [cli_flag, str(apath)]
+                            if (cfg.get("bgmMode") or "keep").strip().lower() == "custom":
+                                bgm_p = find_studio_asset("bgm")
+                                if not bgm_p:
+                                    return False, "Chưa tải file nhạc nền (BGM) riêng! Hãy bấm nút 'Chọn' để tải file MP3/WAV.", []
+                                try:
+                                    bvol = max(0.0, min(2.0, float(cfg.get("bgmVolume", 0.30))))
+                                except (TypeError, ValueError):
+                                    bvol = 0.30
+                                flags += ["--bgm-file", str(bgm_p), "--bgm-volume", f"{bvol:.2f}"]
+                            if cfg.get("autoCrop"):
+                                flags.append("--auto-crop")
+                            for cfg_k, cli_k in (
+                                ("cropPct", "--crop-pct"),
+                                ("brightness", "--brightness"),
+                                ("contrast", "--contrast"),
+                                ("saturation", "--saturation"),
+                                ("sharpness", "--sharpness"),
+                                ("fadeSec", "--fade-sec"),
+                                ("keyframeSec", "--keyframe-sec"),
+                            ):
+                                val = cfg.get(cfg_k)
+                                if val is not None and str(val).strip() != "":
+                                    flags += [cli_k, str(val)]
+                            if (cfg.get("layout") or "").strip():
+                                flags += ["--layout", cfg["layout"].strip()]
+                            if (cfg.get("colorPreset") or "").strip():
+                                flags += ["--color-preset", cfg["colorPreset"].strip()]
+                            if (cfg.get("titleBanner") or "").strip():
+                                flags += ["--title-banner", cfg["titleBanner"].strip()]
+                                if cfg.get("titleSec") is not None:
+                                    flags += ["--title-sec", str(cfg["titleSec"])]
+                            wm_mode = (cfg.get("watermarkMode") or "none").strip().lower()
+                            if wm_mode == "custom":
+                                logo_p = find_studio_asset("logo")
+                                if not logo_p:
+                                    return False, "Chưa tải ảnh Logo riêng! Hãy bấm 'Chọn' hoặc chọn 'Chữ tên kênh'.", []
+                                flags += ["--watermark-file", str(logo_p)]
+                            elif wm_mode == "text" and (cfg.get("watermarkText") or "").strip():
+                                flags += ["--watermark-text", cfg["watermarkText"].strip()]
+                            if wm_mode in ("custom", "text"):
+                                if (cfg.get("watermarkPos") or "").strip():
+                                    flags += ["--watermark-pos", cfg["watermarkPos"].strip()]
+                                if cfg.get("watermarkOpacity") is not None:
+                                    flags += ["--watermark-opacity", str(cfg["watermarkOpacity"])]
+                        if cfg.get("loudnorm"):
+                            flags.append("--loudnorm")
+                        if cfg.get("cleanMetadata"):
+                            flags.append("--clean-metadata")
+                        if (cfg.get("metaTitle") or "").strip():
+                            flags += ["--meta-title", cfg["metaTitle"].strip()]
+                        if (cfg.get("metaAuthor") or "").strip():
+                            flags += ["--meta-author", cfg["metaAuthor"].strip()]
+                        return True, "OK", flags
+
+                    if mode == "audio":
+                        ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=True)
+                        if not ok_f:
+                            return False, msg_f, None
+                        out_file = proj_dir / "dubbed_voice.mp3"
+                        vid_arg = str(video_file) if video_file and video_file.exists() else "-"
+                        e_cmd = [
+                            sys.executable, str(SCRIPTS_DIR / "dub.py"), vid_arg, str(srt_file),
+                            "--audio-only", "--output", str(out_file),
+                            "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate,
+                            *post_flags,
+                        ]
+                        return True, "OK", {"step_key": "export", "job_name": "Xuất Audio MP3", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed_voice.mp3"}
+                    if not video_file or not video_file.exists():
+                        return False, "Chưa có file video trong thư mục này.", None
+                    ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=False)
+                    if not ok_f:
+                        return False, msg_f, None
+                    if mode == "sub":
+                        out_file = proj_dir / "vietsub.mp4"
+                        e_cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--mask-mode", cfg.get("maskMode", "none")]
+                        if cfg.get("maskBox"):
+                            e_cmd += ["--mask-box", cfg["maskBox"]]
+                        if cfg.get("separateVocals"):
+                            e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
+                        e_cmd += post_flags
+                        return True, "OK", {"step_key": "export", "job_name": "Xuất VietSub MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/vietsub.mp4"}
+                    out_file = proj_dir / "dubbed.mp4"
+                    e_cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
+                    if cfg.get("separateVocals"):
+                        e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
+                    if cfg.get("withSub"):
+                        e_cmd += ["--with-sub", "--mask-mode", cfg.get("maskMode", "none")]
+                        if cfg.get("maskBox"):
+                            e_cmd += ["--mask-box", cfg["maskBox"]]
+                    e_cmd += post_flags
+                    return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
+
+                return b_transcribe, b_translate, b_export
+
+            if parsed.path == "/api/batch/add":
+                global _BATCH_COUNTER
+                proj_list = list_projects()
+                proj_map = {p["slug"]: p for p in proj_list}
+                slugs_req = list(body.get("projects") or [])
+                if body.get("all_projects"):
+                    slugs_req = [p["slug"] for p in proj_list]
+                urls_req = [str(u).strip() for u in (body.get("urls") or []) if str(u).strip()]
+                added = 0
+                with STATE_LOCK:
+                    existing_slugs = {it["slug"] for it in BATCH_STATE["items"] if it["status"] in ("pending", "running") and it.get("slug")}
+                    existing_urls = {it["url"] for it in BATCH_STATE["items"] if it["status"] in ("pending", "running") and it.get("url")}
+                    for sl in slugs_req:
+                        sl = str(sl).strip()
+                        if sl in proj_map and sl not in existing_slugs:
+                            _BATCH_COUNTER += 1
+                            BATCH_STATE["items"].append({
+                                "id": f"b{_BATCH_COUNTER}",
+                                "kind": "project",
+                                "slug": sl,
+                                "name": proj_map[sl]["name"],
+                                "url": "",
+                                "status": "pending",
+                                "stage": "Chờ trong hàng đợi",
+                                "output_path": "",
+                                "elapsed_s": 0.0,
+                                "error": "",
+                            })
+                            existing_slugs.add(sl)
+                            added += 1
+                    for u in urls_req:
+                        if u not in existing_urls:
+                            _BATCH_COUNTER += 1
+                            BATCH_STATE["items"].append({
+                                "id": f"b{_BATCH_COUNTER}",
+                                "kind": "url",
+                                "slug": "",
+                                "name": u,
+                                "url": u,
+                                "status": "pending",
+                                "stage": "Chờ tải từ URL",
+                                "output_path": "",
+                                "elapsed_s": 0.0,
+                                "error": "",
+                            })
+                            existing_urls.add(u)
+                            added += 1
+                    BATCH_STATE["total"] = len(BATCH_STATE["items"])
+                self._send_json({"ok": True, "added": added, "total": BATCH_STATE["total"]})
+                return
+
+            if parsed.path == "/api/batch/remove":
+                with STATE_LOCK:
+                    if body.get("clear_all"):
+                        BATCH_STATE["items"] = [it for it in BATCH_STATE["items"] if it["status"] == "running"]
+                    elif body.get("clear_done"):
+                        BATCH_STATE["items"] = [it for it in BATCH_STATE["items"] if it["status"] in ("pending", "running")]
+                    elif body.get("id"):
+                        bid = str(body["id"])
+                        BATCH_STATE["items"] = [it for it in BATCH_STATE["items"] if it["id"] != bid or it["status"] == "running"]
+                    BATCH_STATE["done"] = sum(1 for it in BATCH_STATE["items"] if it["status"] == "done")
+                    BATCH_STATE["failed"] = sum(1 for it in BATCH_STATE["items"] if it["status"] == "error")
+                    BATCH_STATE["total"] = len(BATCH_STATE["items"])
+                self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/batch/stop":
+                with STATE_LOCK:
+                    if BATCH_STATE["running"]:
+                        BATCH_STATE["stop_requested"] = True
+                self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/batch/start":
+                b_transcribe, b_translate, b_export = make_step_builders()
+                mode = (body.get("outputMode") or "dub").strip()
+                if mode not in ("dub", "sub", "audio"):
+                    mode = "dub"
+                from_step = (body.get("fromStep") or "transcribe").strip()
+                auto_mask = bool(body.get("autoMask", True))
+
+                if (body.get("backend") or "gemini").strip() == "gemini":
+                    g_model = (body.get("model") or "gemini-3.5-flash-lite").strip()
+                    ok_k, msg_k = check_gemini_cached(resolve_gemini_keys(body.get("apiKey") or ""), g_model)
+                    if not ok_k:
+                        self._send_json({"error": msg_k}, status=400)
+                        return
+
+                with STATE_LOCK:
+                    if JOB_STATE["running"] or BATCH_STATE["running"]:
+                        self._send_json({"error": "Đang có tác vụ khác chạy, vui lòng đợi hoàn tất."}, status=409)
+                        return
+                    pending_ids = [it["id"] for it in BATCH_STATE["items"] if it["status"] in ("pending", "error")]
+                    if not pending_ids:
+                        self._send_json({"error": "Hàng đợi chưa có video nào cần chạy."}, status=400)
+                        return
+                    for it in BATCH_STATE["items"]:
+                        if it["id"] in pending_ids:
+                            it["status"] = "pending"
+                            it["error"] = ""
+                            it["stage"] = "Chờ trong hàng đợi"
+                    JOB_STATE["running"] = True
+                    BATCH_STATE["running"] = True
+                    BATCH_STATE["stop_requested"] = False
+                    BATCH_STATE["done"] = sum(1 for it in BATCH_STATE["items"] if it["status"] == "done")
+                    BATCH_STATE["failed"] = 0
+                    BATCH_STATE["total"] = len(BATCH_STATE["items"])
+
+                cfg_snapshot = dict(body)
+
+                def batch_worker() -> None:
+                    try:
+                        for bid in pending_ids:
+                            with STATE_LOCK:
+                                if BATCH_STATE["stop_requested"]:
+                                    break
+                                cur_it = next((x for x in BATCH_STATE["items"] if x["id"] == bid), None)
+                                if not cur_it:
+                                    continue
+                                cur_it["status"] = "running"
+                                cur_it["stage"] = "Đang chuẩn bị..."
+                                BATCH_STATE["current_id"] = bid
+
+                            t0 = time.time()
+                            try:
+                                if cur_it["kind"] == "url" and not cur_it["slug"]:
+                                    u_hash = hashlib.sha1(cur_it["url"].encode("utf-8")).hexdigest()[:8]
+                                    slug = f"url_{u_hash}"
+                                    pdir = workdir / slug
+                                    pdir.mkdir(parents=True, exist_ok=True)
+                                    dl_path = pdir / "source.mp4"
+                                    with STATE_LOCK:
+                                        cur_it["stage"] = "Đang tải video từ URL..."
+                                    subprocess.run(
+                                        [sys.executable, str(SCRIPTS_DIR / "fetch.py"), cur_it["url"], "--output", str(dl_path)],
+                                        check=True,
+                                    )
+                                    (pdir / ".project.json").write_text(json.dumps({"name": cur_it["url"]}, ensure_ascii=False), encoding="utf-8")
+                                    with STATE_LOCK:
+                                        cur_it["slug"] = slug
+                                else:
+                                    pdir = workdir / cur_it["slug"]
+
+                                vid = find_project_video(pdir)
+                                if not vid or not vid.exists():
+                                    raise RuntimeError("Không tìm thấy file video trong thư mục project.")
+
+                                current["slug"] = pdir.name
+                                item_cfg = dict(cfg_snapshot)
+                                if auto_mask and mode != "audio" and (item_cfg.get("maskMode") or "none") != "none":
+                                    with STATE_LOCK:
+                                        cur_it["stage"] = "Đang dò & khoanh sub..."
+                                    det = detect_longest_subtitle(vid, pdir / "source.srt" if (pdir / "source.srt").exists() else None)
+                                    if det.get("box"):
+                                        item_cfg["maskBox"] = det["box"]
+
+                                steps_to_run: list[dict] = []
+                                if from_step == "translate":
+                                    ok2, msg2, s2 = b_translate(item_cfg, pdir, skip_src_check=False)
+                                    if not ok2 or not s2:
+                                        raise RuntimeError(msg2)
+                                    steps_to_run.append(s2)
+                                    reset_all = False
+                                else:
+                                    s1 = b_transcribe(item_cfg, pdir, vid)
+                                    ok2, msg2, s2 = b_translate(item_cfg, pdir, skip_src_check=True)
+                                    if not ok2 or not s2:
+                                        raise RuntimeError(msg2)
+                                    steps_to_run.extend([s1, s2])
+                                    reset_all = True
+
+                                ok3, msg3, s3 = b_export(mode, item_cfg, pdir, vid, skip_srt_check=True)
+                                if not ok3 or not s3:
+                                    raise RuntimeError(msg3)
+                                steps_to_run.append(s3)
+
+                                with STATE_LOCK:
+                                    cur_it["stage"] = f"Đang xử lý ({len(steps_to_run)} bước)..."
+                                rc, out_rel = _run_steps_sync(steps_to_run, f"Hàng loạt · {cur_it['name']}", reset_all=reset_all)
+                                elapsed = round(max(0.0, time.time() - t0), 1)
+                                with STATE_LOCK:
+                                    cur_it["elapsed_s"] = elapsed
+                                    if rc == 0:
+                                        cur_it["status"] = "done"
+                                        cur_it["output_path"] = out_rel
+                                        cur_it["stage"] = f"Hoàn thành ({out_rel})" if out_rel else "Hoàn thành ✓"
+                                        BATCH_STATE["done"] += 1
+                                    else:
+                                        cur_it["status"] = "error"
+                                        cur_it["error"] = f"Thất bại ở bước xử lý (code {rc})"
+                                        cur_it["stage"] = cur_it["error"]
+                                        BATCH_STATE["failed"] += 1
+                            except Exception as exc:
+                                elapsed = round(max(0.0, time.time() - t0), 1)
+                                with STATE_LOCK:
+                                    cur_it["elapsed_s"] = elapsed
+                                    cur_it["status"] = "error"
+                                    cur_it["error"] = str(exc)
+                                    cur_it["stage"] = str(exc)[:140]
+                                    BATCH_STATE["failed"] += 1
+                    finally:
+                        with STATE_LOCK:
+                            BATCH_STATE["running"] = False
+                            BATCH_STATE["stop_requested"] = False
+                            BATCH_STATE["current_id"] = ""
+                            JOB_STATE["running"] = False
+
+                threading.Thread(target=batch_worker, daemon=True).start()
+                self._send_json({"started": True, "queued": len(pending_ids)})
+                return
+
             pdir = active_dir()
             if not pdir:
                 self._send_json({"error": "Chưa chọn hoặc tải video nào lên."}, status=400)
@@ -2438,175 +3043,7 @@ def make_handler(workdir: Path):
                 self._send_json({"ok": True})
                 return
 
-            def build_transcribe_step(cfg: dict, proj_dir: Path, video_file: Path) -> dict:
-                t_cmd = [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "transcribe.py"),
-                    str(video_file),
-                    "--output",
-                    str(proj_dir / "source.srt"),
-                    "--model",
-                    cfg.get("whisperModel") or cfg.get("model", "small"),
-                    "--device",
-                    cfg.get("device", "auto"),
-                ]
-                lang = (cfg.get("lang") if "lang" in cfg else cfg.get("src")) or ""
-                if lang:
-                    t_cmd += ["--lang", lang]
-                if cfg.get("separateVocals"):
-                    t_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
-                return {"step_key": "transcribe", "job_name": "Tách thoại (Whisper)", "cmd": t_cmd}
-
-            def build_translate_step(cfg: dict, proj_dir: Path, skip_src_check: bool = False) -> tuple[bool, str, dict | None]:
-                src_srt = proj_dir / "source.srt"
-                if not skip_src_check and not src_srt.exists():
-                    return False, "Chưa có file thoại gốc (source.srt)! Hãy bấm 'Tách thoại' trước.", None
-                backend = (cfg.get("backend") or "gemini").strip()
-                model = (cfg.get("model") or ("gemini-3.5-flash-lite" if backend == "gemini" else "qwen2.5:7b")).strip()
-                genre = cfg.get("genre", "auto")
-                custom_prompt = (cfg.get("customPrompt") or "").strip()
-                tr_cmd = [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "translate_srt.py"),
-                    str(src_srt),
-                    "--output",
-                    str(proj_dir / "vi.srt"),
-                    "--backend",
-                    backend,
-                    "--model",
-                    model,
-                    "--genre",
-                    genre,
-                ]
-                if custom_prompt:
-                    tr_cmd += ["--custom-prompt", custom_prompt]
-                if cfg.get("src"):
-                    tr_cmd += ["--src", "zh-CN" if cfg["src"] == "zh" else cfg["src"]]
-                rate_str = str(cfg.get("rate") or "").strip().rstrip("%")
-                if rate_str and re.fullmatch(r"[+-]?\d+", rate_str):
-                    tr_cmd += ["--base-rate-pct", rate_str]
-                extra_env: dict[str, str] = {}
-                if backend == "gemini":
-                    keys = resolve_gemini_keys(cfg.get("apiKey") or "")
-                    ok_k, msg_k = check_gemini_cached(keys, model)
-                    if not ok_k:
-                        return False, msg_k, None
-                    extra_env["GEMINI_API_KEYS"] = ",".join(keys)
-                    extra_env["GEMINI_API_KEY"] = keys[0]
-                return True, "OK", {"step_key": "translate", "job_name": f"Dịch phụ đề ({backend})", "cmd": tr_cmd, "extra_env": extra_env}
-
-            def build_export_step(mode: str, cfg: dict, proj_dir: Path, video_file: Path | None, skip_srt_check: bool = False) -> tuple[bool, str, dict | None]:
-                if skip_srt_check:
-                    srt_file = proj_dir / "vi.srt"
-                else:
-                    ok_r, msg_r, srt_file = validate_before_render(cfg, proj_dir)
-                    if not ok_r or srt_file is None:
-                        return False, msg_r, None
-                raw_rate = (cfg.get("rate") or "").strip() or "+0%"
-
-                def resolve_post_flags(for_audio_only: bool = False) -> tuple[bool, str, list[str]]:
-                    flags: list[str] = []
-                    if not for_audio_only:
-                        for kind, cli_flag in (("intro", "--intro"), ("outro", "--outro")):
-                            mode_val = (cfg.get(f"{kind}Mode") or "none").strip().lower()
-                            if mode_val == "demo":
-                                flags += [cli_flag, "demo"]
-                            elif mode_val == "custom":
-                                apath = find_studio_asset(kind)
-                                if not apath:
-                                    return False, f"Chưa tải file {kind.upper()} riêng! Hãy bấm nút 'Chọn' hoặc chuyển sang 'Demo Studio'.", []
-                                flags += [cli_flag, str(apath)]
-                        if (cfg.get("bgmMode") or "keep").strip().lower() == "custom":
-                            bgm_p = find_studio_asset("bgm")
-                            if not bgm_p:
-                                return False, "Chưa tải file nhạc nền (BGM) riêng! Hãy bấm nút 'Chọn' để tải file MP3/WAV.", []
-                            try:
-                                bvol = max(0.0, min(2.0, float(cfg.get("bgmVolume", 0.30))))
-                            except (TypeError, ValueError):
-                                bvol = 0.30
-                            flags += ["--bgm-file", str(bgm_p), "--bgm-volume", f"{bvol:.2f}"]
-                        if cfg.get("autoCrop"):
-                            flags.append("--auto-crop")
-                        for cfg_k, cli_k in (
-                            ("cropPct", "--crop-pct"),
-                            ("brightness", "--brightness"),
-                            ("contrast", "--contrast"),
-                            ("saturation", "--saturation"),
-                            ("sharpness", "--sharpness"),
-                            ("fadeSec", "--fade-sec"),
-                            ("keyframeSec", "--keyframe-sec"),
-                        ):
-                            val = cfg.get(cfg_k)
-                            if val is not None and str(val).strip() != "":
-                                flags += [cli_k, str(val)]
-                        if (cfg.get("layout") or "").strip():
-                            flags += ["--layout", cfg["layout"].strip()]
-                        if (cfg.get("colorPreset") or "").strip():
-                            flags += ["--color-preset", cfg["colorPreset"].strip()]
-                        if (cfg.get("titleBanner") or "").strip():
-                            flags += ["--title-banner", cfg["titleBanner"].strip()]
-                            if cfg.get("titleSec") is not None:
-                                flags += ["--title-sec", str(cfg["titleSec"])]
-                        wm_mode = (cfg.get("watermarkMode") or "none").strip().lower()
-                        if wm_mode == "custom":
-                            logo_p = find_studio_asset("logo")
-                            if not logo_p:
-                                return False, "Chưa tải ảnh Logo riêng! Hãy bấm 'Chọn' hoặc chọn 'Chữ tên kênh'.", []
-                            flags += ["--watermark-file", str(logo_p)]
-                        elif wm_mode == "text" and (cfg.get("watermarkText") or "").strip():
-                            flags += ["--watermark-text", cfg["watermarkText"].strip()]
-                        if wm_mode in ("custom", "text"):
-                            if (cfg.get("watermarkPos") or "").strip():
-                                flags += ["--watermark-pos", cfg["watermarkPos"].strip()]
-                            if cfg.get("watermarkOpacity") is not None:
-                                flags += ["--watermark-opacity", str(cfg["watermarkOpacity"])]
-                    if cfg.get("loudnorm"):
-                        flags.append("--loudnorm")
-                    if cfg.get("cleanMetadata"):
-                        flags.append("--clean-metadata")
-                    if (cfg.get("metaTitle") or "").strip():
-                        flags += ["--meta-title", cfg["metaTitle"].strip()]
-                    if (cfg.get("metaAuthor") or "").strip():
-                        flags += ["--meta-author", cfg["metaAuthor"].strip()]
-                    return True, "OK", flags
-
-                if mode == "audio":
-                    ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=True)
-                    if not ok_f:
-                        return False, msg_f, None
-                    out_file = proj_dir / "dubbed_voice.mp3"
-                    vid_arg = str(video_file) if video_file and video_file.exists() else "-"
-                    e_cmd = [
-                        sys.executable, str(SCRIPTS_DIR / "dub.py"), vid_arg, str(srt_file),
-                        "--audio-only", "--output", str(out_file),
-                        "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate,
-                        *post_flags,
-                    ]
-                    return True, "OK", {"step_key": "export", "job_name": "Xuất Audio MP3", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed_voice.mp3"}
-                if not video_file or not video_file.exists():
-                    return False, "Chưa có file video trong thư mục này.", None
-                ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=False)
-                if not ok_f:
-                    return False, msg_f, None
-                if mode == "sub":
-                    out_file = proj_dir / "vietsub.mp4"
-                    e_cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--mask-mode", cfg.get("maskMode", "none")]
-                    if cfg.get("maskBox"):
-                        e_cmd += ["--mask-box", cfg["maskBox"]]
-                    if cfg.get("separateVocals"):
-                        e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
-                    e_cmd += post_flags
-                    return True, "OK", {"step_key": "export", "job_name": "Xuất VietSub MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/vietsub.mp4"}
-                out_file = proj_dir / "dubbed.mp4"
-                e_cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
-                if cfg.get("separateVocals"):
-                    e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
-                if cfg.get("withSub"):
-                    e_cmd += ["--with-sub", "--mask-mode", cfg.get("maskMode", "none")]
-                    if cfg.get("maskBox"):
-                        e_cmd += ["--mask-box", cfg["maskBox"]]
-                e_cmd += post_flags
-                return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
+            build_transcribe_step, build_translate_step, build_export_step = make_step_builders()
 
             if parsed.path == "/api/cleanup":
                 with STATE_LOCK:

@@ -31,7 +31,7 @@ Khi về nhà mở repo lên, chỉ cần chọn từng mục `[ ]` bên dưới
 
 - [x] **Bật GPU Encode (`h264_nvenc`) trong `render_sub.py` và `dub.py`**
   - Tự kiểm tra máy có NVIDIA NVENC không; nếu có thì encode bằng `h264_nvenc` (fallback `libx264` nếu lỗi/không có GPU) để giảm thời gian render video gấp 3–6 lần.
-- [ ] **Hàng đợi xử lý hàng loạt (`Batch Queue`)**
+- [x] **Hàng đợi xử lý hàng loạt (`Batch Queue`)**
   - Cho phép thêm nhiều video (hoặc nhiều link `yt-dlp`) vào danh sách chờ trên Web UI.
   - Tự chạy tuần tự xuyên đêm: `Tách thoại → Tự khoanh sub 4 cạnh → Dịch → Xuất thành phẩm` cho từng video trong folder riêng biệt.
 - [x] **Dọn file tạm thông minh trong `workspace/`**
