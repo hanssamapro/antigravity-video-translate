@@ -47,6 +47,9 @@ GEMINI_TTS_MODELS = {
     "gemini-lite": "gemini-3.8-flash-lite-tts",
     "gemini-flash": "gemini-3.8-flash-tts",
 }
+GEMINI_MALE_POOL = ["Charon", "Puck", "Fenrir", "Orus"]
+GEMINI_FEMALE_POOL = ["Kore", "Aoede", "Zephyr", "Leda"]
+EDGE_PITCH_STEPS = ["+0Hz", "-12Hz", "+10Hz", "-18Hz", "+16Hz", "-6Hz"]
 
 
 def normalize_rate(rate: str | None) -> str:
@@ -84,6 +87,7 @@ async def synth_cues(
     rate: str,
     concurrency: int = 4,
     cue_voices: list[str] | None = None,
+    cue_pitches: list[str] | None = None,
 ) -> list[Path]:
     import edge_tts
 
@@ -97,11 +101,12 @@ async def synth_cues(
         mp3_path = tmp_dir / f"cue_{i:04d}.mp3"
         text = e.text.replace("\n", " ").strip() or "..."
         target_voice = cue_voices[i] if (cue_voices and i < len(cue_voices)) else voice
+        target_pitch = (cue_pitches[i] if (cue_pitches and i < len(cue_pitches)) else "+0Hz") or "+0Hz"
         last_err: Exception | None = None
         async with sem:
             for attempt in range(5):
                 try:
-                    comm = edge_tts.Communicate(text, voice=target_voice, rate=safe_rate)
+                    comm = edge_tts.Communicate(text, voice=target_voice, rate=safe_rate, pitch=target_pitch)
                     await comm.save(str(mp3_path))
                     if mp3_path.exists() and mp3_path.stat().st_size > 0:
                         last_err = None
@@ -119,18 +124,126 @@ async def synth_cues(
     return list(await asyncio.gather(*(synth_one(i, e) for i, e in enumerate(entries))))
 
 
-def load_roles_map(srt_path: Path, roles_file: str | None = None) -> dict[str, str]:
-    """Load optional per-cue speaker role tags (`M`/`F`) from JSON."""
-    cand = Path(roles_file) if roles_file else srt_path.with_suffix(".roles.json")
+def load_speakers_meta(srt_path: Path, speakers_file: str | None = None) -> dict[str, dict]:
+    """Load acoustic speaker metadata (`speakers.json`) mapping speaker ID -> `{gender, f0_hz, ...}`."""
+    cand = Path(speakers_file) if speakers_file else (srt_path.parent / "speakers.json")
     if not cand.is_file():
         return {}
     try:
         raw = json.loads(cand.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {str(k): str(v).strip().upper() for k, v in raw.items() if str(v).strip()}
+        sp = raw.get("speakers") if isinstance(raw, dict) else None
+        if isinstance(sp, dict):
+            return {str(k).strip().upper(): v for k, v in sp.items() if isinstance(v, dict)}
     except Exception:
         pass
     return {}
+
+
+def load_roles_map(srt_path: Path, roles_file: str | None = None, speakers_file: str | None = None) -> dict[str, str]:
+    """Load per-cue speaker IDs (`S1`, `S2`, ... or legacy `M`/`F`) from JSON."""
+    cand = Path(roles_file) if roles_file else srt_path.with_suffix(".roles.json")
+    if cand.is_file():
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v).strip().upper() for k, v in raw.items() if str(v).strip()}
+        except Exception:
+            pass
+    sp_cand = Path(speakers_file) if speakers_file else (srt_path.parent / "speakers.json")
+    if sp_cand.is_file():
+        try:
+            raw = json.loads(sp_cand.read_text(encoding="utf-8"))
+            roles = raw.get("roles") if isinstance(raw, dict) else None
+            if isinstance(roles, dict):
+                return {str(k): str(v).strip().upper() for k, v in roles.items() if str(v).strip()}
+        except Exception:
+            pass
+    return {}
+
+
+def _parse_speaker_voice_spec(raw_spec: str | None) -> dict[str, str]:
+    txt = (raw_spec or "").strip()
+    if not txt:
+        return {}
+    data: dict | None = None
+    p = Path(txt)
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+    elif txt.startswith("{"):
+        try:
+            data = json.loads(txt)
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        return {}
+    return {str(k).strip().upper(): str(v).strip() for k, v in data.items() if str(v).strip()}
+
+
+def build_speaker_voice_map(
+    roles_map: dict[str, str],
+    speakers_meta: dict[str, dict],
+    tts_engine: str,
+    default_voice: str,
+    male_voice: str,
+    female_voice: str,
+    explicit_map: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Assign distinct voices (and subtle pitch offsets on Edge-TTS) to `S1`, `S2`, ... speakers."""
+    explicit = explicit_map or {}
+    seen_sids: list[str] = []
+    for k in sorted(speakers_meta.keys()):
+        if k not in seen_sids:
+            seen_sids.append(k)
+    for r in roles_map.values():
+        if r and r not in ("M", "F") and r not in seen_sids:
+            seen_sids.append(r)
+
+    voice_map: dict[str, str] = {"M": male_voice or default_voice, "F": female_voice or default_voice}
+    pitch_map: dict[str, str] = {"M": "+0Hz", "F": "+0Hz"}
+    m_idx = 0
+    f_idx = 0
+    edge_gender_count = {"M": 0, "F": 0, "": 0}
+
+    for rank, sid in enumerate(seen_sids):
+        exp = explicit.get(sid, "")
+        if exp:
+            if "|" in exp:
+                v_part, p_part = exp.split("|", 1)
+                voice_map[sid] = v_part.strip() or default_voice
+                pitch_map[sid] = p_part.strip() or "+0Hz"
+            else:
+                voice_map[sid] = exp
+                pitch_map[sid] = "+0Hz"
+            continue
+
+        gender = str((speakers_meta.get(sid) or {}).get("gender") or "").upper()
+        if tts_engine in GEMINI_TTS_MODELS:
+            if gender == "M":
+                voice_map[sid] = GEMINI_MALE_POOL[m_idx % len(GEMINI_MALE_POOL)]
+                m_idx += 1
+            elif gender == "F":
+                voice_map[sid] = GEMINI_FEMALE_POOL[f_idx % len(GEMINI_FEMALE_POOL)]
+                f_idx += 1
+            else:
+                pool = GEMINI_MALE_POOL if rank % 2 == 0 else GEMINI_FEMALE_POOL
+                voice_map[sid] = pool[(rank // 2) % len(pool)]
+            pitch_map[sid] = "+0Hz"
+        else:
+            if gender == "M":
+                v_edge = male_voice or default_voice
+            elif gender == "F":
+                v_edge = female_voice or default_voice
+            else:
+                v_edge = (male_voice or default_voice) if rank % 2 == 0 else (female_voice or default_voice)
+            g_cnt = edge_gender_count.get(gender, 0)
+            edge_gender_count[gender] = g_cnt + 1
+            voice_map[sid] = v_edge
+            pitch_map[sid] = EDGE_PITCH_STEPS[g_cnt % len(EDGE_PITCH_STEPS)]
+
+    return voice_map, pitch_map
 
 
 def resolve_cue_voices(
@@ -140,19 +253,34 @@ def resolve_cue_voices(
     roles_map: dict[str, str] | None = None,
     male_voice: str = "",
     female_voice: str = "",
+    speaker_voice_map: dict[str, str] | None = None,
 ) -> list[str]:
     if not multi_voice or not roles_map:
         return [default_voice] * len(entries)
+    smap = speaker_voice_map or {}
     out: list[str] = []
     for e in entries:
         r = roles_map.get(str(e.index), "")
-        if r == "M" and male_voice:
+        if r and r in smap and smap[r]:
+            out.append(smap[r])
+        elif r == "M" and male_voice:
             out.append(male_voice)
         elif r == "F" and female_voice:
             out.append(female_voice)
         else:
             out.append(default_voice)
     return out
+
+
+def resolve_cue_pitches(
+    entries: list[SrtEntry],
+    multi_voice: bool = False,
+    roles_map: dict[str, str] | None = None,
+    speaker_pitch_map: dict[str, str] | None = None,
+) -> list[str]:
+    if not multi_voice or not roles_map or not speaker_pitch_map:
+        return ["+0Hz"] * len(entries)
+    return [speaker_pitch_map.get(roles_map.get(str(e.index), ""), "+0Hz") for e in entries]
 
 
 def _post_gemini_api(url: str, key: str, payload: dict, timeout: int = 90) -> dict:
@@ -406,8 +534,10 @@ def main() -> None:
     ap.add_argument("--voice-cache-file", default=None, help="JSON path caching designed Gemini voice IDs")
     ap.add_argument("--api-key", default=None, help="Gemini API key(s) for Gemini TTS")
     ap.add_argument("--env-file", default=None, help="Optional .env file for Gemini TTS")
-    ap.add_argument("--multi-voice", action="store_true", help="Switch male/female voices automatically using <srt>.roles.json")
+    ap.add_argument("--multi-voice", action="store_true", help="Switch speaker voices automatically using roles/speakers JSON")
     ap.add_argument("--roles-file", default=None, help="Optional speaker role map JSON path")
+    ap.add_argument("--speakers-file", default=None, help="Optional speakers.json metadata path from audio diarization")
+    ap.add_argument("--speaker-voices", default="", help="JSON string or file overriding voice per speaker ID (e.g. '{\"S1\":\"Charon\",\"S2\":\"Puck\"}')")
     ap.add_argument("--male-voice", default="", help="Male voice override when --multi-voice is set")
     ap.add_argument("--female-voice", default="", help="Female voice override when --multi-voice is set")
     ap.add_argument("--rate", default="+5%", help="edge-tts base speaking rate, e.g. +0%%, +10%%")
@@ -446,7 +576,9 @@ def main() -> None:
     if not entries:
         sys.exit(f"No subtitle entries in {srt_path}")
 
-    roles_map = load_roles_map(srt_path, args.roles_file) if args.multi_voice else {}
+    roles_map = load_roles_map(srt_path, args.roles_file, args.speakers_file) if args.multi_voice else {}
+    speakers_meta = load_speakers_meta(srt_path, args.speakers_file) if args.multi_voice else {}
+    explicit_sp_voices = _parse_speaker_voice_spec(args.speaker_voices) if args.multi_voice else {}
 
     has_video = args.video not in ("-", "none", "NONE", "") and Path(args.video).exists()
     if not has_video and not args.audio_only:
@@ -483,7 +615,10 @@ def main() -> None:
                     base_voice, _ = create_or_get_gemini_voice(args.voice_prompt, tts_model, g_keys, cache_path=cache_p)
                 m_voice = args.male_voice or "Charon"
                 f_voice = args.female_voice or "Kore"
-                cue_voices = resolve_cue_voices(entries, base_voice, args.multi_voice, roles_map, m_voice, f_voice)
+                sp_vmap, _ = build_speaker_voice_map(
+                    roles_map, speakers_meta, args.tts_engine, base_voice, m_voice, f_voice, explicit_sp_voices
+                )
+                cue_voices = resolve_cue_voices(entries, base_voice, args.multi_voice, roles_map, m_voice, f_voice, sp_vmap)
                 print(f"Synthesizing {len(entries)} cues with {tts_model} (base={base_voice}, multi_voice={bool(args.multi_voice and roles_map)})...", flush=True)
                 mp3s = asyncio.run(
                     synth_cues_gemini(
@@ -499,9 +634,23 @@ def main() -> None:
             else:
                 m_voice = args.male_voice or "vi-VN-NamMinhNeural"
                 f_voice = args.female_voice or "vi-VN-HoaiMyNeural"
-                cue_voices = resolve_cue_voices(entries, args.voice, args.multi_voice, roles_map, m_voice, f_voice)
+                sp_vmap, sp_pmap = build_speaker_voice_map(
+                    roles_map, speakers_meta, args.tts_engine, args.voice, m_voice, f_voice, explicit_sp_voices
+                )
+                cue_voices = resolve_cue_voices(entries, args.voice, args.multi_voice, roles_map, m_voice, f_voice, sp_vmap)
+                cue_pitches = resolve_cue_pitches(entries, args.multi_voice, roles_map, sp_pmap)
                 print(f"Synthesizing {len(entries)} cues with {args.voice} (multi_voice={bool(args.multi_voice and roles_map)})...", flush=True)
-                mp3s = asyncio.run(synth_cues(entries, tmp_dir, args.voice, args.rate, concurrency=args.tts_concurrency, cue_voices=cue_voices))
+                mp3s = asyncio.run(
+                    synth_cues(
+                        entries,
+                        tmp_dir,
+                        args.voice,
+                        args.rate,
+                        concurrency=args.tts_concurrency,
+                        cue_voices=cue_voices,
+                        cue_pitches=cue_pitches,
+                    )
+                )
             emit_progress(55 if args.audio_only else 45, "Đang ghép timeline giọng nói...")
             dub_wav = build_dub_track(entries, mp3s, dur_s, tmp_dir, args.max_speed)
 

@@ -11,6 +11,9 @@ CORE = {
     "edge_tts": "edge-tts",
     "PIL": "pillow",
     "deep_translator": "deep-translator",
+    "numpy": "numpy",
+    "scipy": "scipy",
+    "onnxruntime": "onnxruntime",
 }
 OPTIONAL = {
     "yt_dlp": "yt-dlp",

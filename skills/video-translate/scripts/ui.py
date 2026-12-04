@@ -894,8 +894,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
           <button data-job-btn="1" onclick="runTranscribe()">Tách thoại</button>
         </div>
-        <div class="row" style="margin-bottom:6px;">
-          <label class="inline-check" title="Chạy Demucs 1 lần, dùng chung vocal sạch cho Whisper và nhạc nền cho Lồng tiếng"><input type="checkbox" id="sepVocalsTranscribe" onchange="syncSepVocals(this.checked)" /> Lọc nhạc nền trước khi tách thoại (Demucs cache)</label>
+        <div class="row" style="margin-bottom:6px;gap:12px;">
+          <label class="inline-check" title="Chạy Demucs 1 lần, dùng chung vocal sạch cho Whisper và nhạc nền cho Lồng tiếng"><input type="checkbox" id="sepVocalsTranscribe" onchange="syncSepVocals(this.checked)" /> Lọc nhạc nền (Demucs)</label>
+          <label class="inline-check" title="Phân tích giọng nói gốc bằng CAM++ ONNX để tự tách Người 1 / Người 2 / Người 3... kể cả 2 người cùng giới"><input type="checkbox" id="diarizeAudio" checked /> Tách người nói (Audio)</label>
         </div>
         <div id="stepBox-transcribe" class="step-monitor">
           <div class="step-monitor-head">
@@ -969,7 +970,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </label>
         </div>
         <div class="row" style="margin:6px 0;">
-          <label class="inline-check" style="flex:1;" title="Gemini nhận diện giọng Nam/Nữ từng câu lưu vào vi.roles.json để lồng tiếng 2 vai"><input type="checkbox" id="detectRoles" checked /> Phân vai Nam/Nữ tự động</label>
+          <label class="inline-check" style="flex:1;" title="Chỉ dùng khi không tách người nói bằng Audio ở trên (Gemini đoán Nam/Nữ từ chữ)"><input type="checkbox" id="detectRoles" /> Đoán Nam/Nữ từ chữ</label>
           <label class="inline-check" style="flex:1;" title="Tự viết 3 tiêu đề, mô tả và hashtag lưu thành post_info.txt"><input type="checkbox" id="genPostInfo" checked /> Tạo Title &amp; Hashtag</label>
         </div>
         <div id="stepBox-translate" class="step-monitor">
@@ -993,9 +994,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <div class="card-head">
         <h2 class="card-title"><span class="step-tag">03</span> Phụ đề (vi.srt)</h2>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <span id="srtStatusPill" class="pill" style="display:none;"></span>
           <a id="srtDownload" href="#" style="display:none;font-size:12px;color:#38bdf8;font-weight:600;text-decoration:none;">⬇ Tải vi.srt</a>
+          <button class="secondary" data-job-btn="1" type="button" onclick="runDiarizeNow()" title="Quét âm thanh gốc bằng CAM++ ONNX để tách S1, S2, S3... kể cả 2 người cùng giới">🎙 Tách người nói</button>
           <button class="secondary" onclick="saveViSrt(false)">Cập nhật vi.srt</button>
         </div>
       </div>
@@ -1057,10 +1059,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="row">
-          <label class="inline-check" style="flex:1;" title="Đọc xen kẽ Nam/Nữ theo cột Vai ở bảng phụ đề"><input type="checkbox" id="multiVoice" checked /> Phân vai Nam/Nữ</label>
+          <label class="inline-check" style="flex:1;" title="Đọc đa giọng theo từng người nói S1/S2/S3 (hoặc Nam/Nữ) ở bảng phụ đề"><input type="checkbox" id="multiVoice" /> Đa giọng theo nhân vật</label>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" onchange="syncSepVocals(this.checked)" /> Tách nhạc nền</label>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
         </div>
+        <details id="speakerVoiceBox" style="display:none;border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(15,23,42,0.55);margin:6px 0;">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#38bdf8;user-select:none;">🎙 Gán giọng từng nhân vật (<span id="speakerCountBadge">0</span>)</summary>
+          <div id="speakerVoiceRows" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;"></div>
+        </details>
         <details style="border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(15,23,42,0.55);margin:6px 0;">
           <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#cbd5e1;user-select:none;">⚙ Hậu kỳ xuất (Intro / Outro · Thay BGM · Metadata)</summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
@@ -1580,8 +1586,13 @@ function runTranscribe() {
     lang: document.getElementById('srcLang').value,
     model: document.getElementById('whisperModel').value,
     device: document.getElementById('device').value,
-    separateVocals: document.getElementById('sepVocals').checked
+    separateVocals: document.getElementById('sepVocals').checked,
+    diarizeAudio: document.getElementById('diarizeAudio').checked
   });
+}
+
+function runDiarizeNow() {
+  postJson('/api/diarize', {});
 }
 
 function toggleTranslateFields() {
@@ -1849,6 +1860,7 @@ async function runDub() {
     voicePrompt: document.getElementById('voicePrompt').value.trim(),
     voiceStyle: document.getElementById('voiceStyle').value.trim(),
     multiVoice: document.getElementById('multiVoice').checked,
+    speakerVoices: collectSpeakerVoices(),
     rate: document.getElementById('voiceRate').value,
     separateVocals: document.getElementById('sepVocals').checked,
     withSub: document.getElementById('withSub').checked,
@@ -1870,6 +1882,7 @@ async function runDubAudio() {
     voicePrompt: document.getElementById('voicePrompt').value.trim(),
     voiceStyle: document.getElementById('voiceStyle').value.trim(),
     multiVoice: document.getElementById('multiVoice').checked,
+    speakerVoices: collectSpeakerVoices(),
     rate: document.getElementById('voiceRate').value,
     ...collectExportOpts()
   });
@@ -1886,6 +1899,7 @@ function collectAllSettings() {
     lang: document.getElementById('srcLang').value,
     whisperModel: document.getElementById('whisperModel').value,
     device: document.getElementById('device').value,
+    diarizeAudio: document.getElementById('diarizeAudio').checked,
     backend: b,
     model,
     genre: document.getElementById('trGenre').value,
@@ -1899,6 +1913,7 @@ function collectAllSettings() {
     voicePrompt: document.getElementById('voicePrompt').value.trim(),
     voiceStyle: document.getElementById('voiceStyle').value.trim(),
     multiVoice: document.getElementById('multiVoice').checked,
+    speakerVoices: collectSpeakerVoices(),
     rate: document.getElementById('voiceRate').value,
     separateVocals: document.getElementById('sepVocals').checked,
     withSub: document.getElementById('withSub').checked,
@@ -2051,26 +2066,110 @@ document.getElementById('srtBody').addEventListener('change', () => {
   if (srtDirty) saveViSrt(true);
 });
 
+let activeSpeakers = {};
+
+function roleColor(r) {
+  const palette = {
+    S1: '#38bdf8', S2: '#f472b6', S3: '#34d399', S4: '#fbbf24', S5: '#a78bfa', S6: '#fb7185',
+    M: '#38bdf8', F: '#f472b6'
+  };
+  return palette[r] || '#94a3b8';
+}
+
 function roleLabel(r) {
+  if (!r) return '·';
   if (r === 'M') return '♂ Nam';
   if (r === 'F') return '♀ Nữ';
-  return '·';
+  const meta = activeSpeakers[r];
+  if (meta && meta.gender === 'M') return r + '♂';
+  if (meta && meta.gender === 'F') return r + '♀';
+  return r;
 }
 
 function cycleRowRole(btn) {
   const cur = btn.dataset.role || '';
-  const next = cur === '' ? 'M' : (cur === 'M' ? 'F' : '');
+  const known = Object.keys(activeSpeakers);
+  document.querySelectorAll('#srtBody button[data-role]').forEach(b => {
+    const v = b.dataset.role;
+    if (v && !known.includes(v)) known.push(v);
+  });
+  const opts = known.length ? ['', ...known, ...(known.includes('S1') ? [] : ['S1', 'S2'])] : ['', 'S1', 'S2', 'M', 'F'];
+  const idx = opts.indexOf(cur);
+  const next = opts[(idx + 1) % opts.length];
   btn.dataset.role = next;
   btn.textContent = roleLabel(next);
-  btn.style.color = next === 'M' ? '#38bdf8' : (next === 'F' ? '#f472b6' : '#94a3b8');
+  btn.style.color = roleColor(next);
+  btn.title = (activeSpeakers[next] && activeSpeakers[next].label) || '';
   srtDirty = true;
   setSrtStatus('Chưa lưu ●', '#f59e0b');
+}
+
+function collectSpeakerVoices() {
+  const out = {};
+  document.querySelectorAll('#speakerVoiceRows select[data-speaker-id]').forEach(sel => {
+    if (sel.value) out[sel.dataset.speakerId] = sel.value;
+  });
+  return out;
+}
+
+function renderSpeakerVoiceRows(speakers, roles) {
+  activeSpeakers = speakers || {};
+  const box = document.getElementById('speakerVoiceBox');
+  const rowsWrap = document.getElementById('speakerVoiceRows');
+  const badge = document.getElementById('speakerCountBadge');
+  const sids = Object.keys(activeSpeakers);
+  Object.values(roles || {}).forEach(r => {
+    if (r && r !== 'M' && r !== 'F' && !sids.includes(r)) sids.push(r);
+  });
+  if (!sids.length) {
+    box.style.display = 'none';
+    rowsWrap.innerHTML = '';
+    return;
+  }
+  const prevVals = collectSpeakerVoices();
+  box.style.display = 'block';
+  badge.textContent = String(sids.length);
+  if (sids.length >= 2) box.open = true;
+  const optHtml = `
+    <option value="">Tự động theo giới &amp; thứ tự</option>
+    <optgroup label="Edge-TTS (Miễn phí)">
+      <option value="vi-VN-NamMinhNeural|+0Hz">Nam Minh (Nam chuẩn)</option>
+      <option value="vi-VN-NamMinhNeural|-12Hz">Nam Minh (Nam trầm -12Hz)</option>
+      <option value="vi-VN-NamMinhNeural|+10Hz">Nam Minh (Nam sáng +10Hz)</option>
+      <option value="vi-VN-HoaiMyNeural|+0Hz">Hoài My (Nữ chuẩn)</option>
+      <option value="vi-VN-HoaiMyNeural|-12Hz">Hoài My (Nữ trầm -12Hz)</option>
+      <option value="vi-VN-HoaiMyNeural|+10Hz">Hoài My (Nữ cao +10Hz)</option>
+    </optgroup>
+    <optgroup label="Gemini 3.8 TTS (Cần Engine Gemini)">
+      <option value="Charon">Charon (Nam trầm)</option>
+      <option value="Puck">Puck (Nam năng động)</option>
+      <option value="Fenrir">Fenrir (Nam mạnh mẽ)</option>
+      <option value="Orus">Orus (Nam điềm đạm)</option>
+      <option value="Kore">Kore (Nữ ấm áp)</option>
+      <option value="Aoede">Aoede (Nữ sáng rõ)</option>
+      <option value="Zephyr">Zephyr (Nữ trẻ trung)</option>
+      <option value="Leda">Leda (Nữ nhẹ nhàng)</option>
+    </optgroup>`;
+  rowsWrap.innerHTML = sids.map(sid => {
+    const info = activeSpeakers[sid];
+    const desc = (info && info.label) ? info.label : sid;
+    const savedKey = 'vt_spk_v_' + (activeProject || 'default') + '_' + sid;
+    const saved = prevVals[sid] || localStorage.getItem(savedKey) || '';
+    return `<div class="row" style="align-items:center;"><span class="pill" style="min-width:150px;color:${roleColor(sid)};">${desc}</span><select data-speaker-id="${sid}" onchange="localStorage.setItem('vt_spk_v_'+(activeProject||'default')+'_${sid}', this.value)" style="flex:1;">${optHtml}</select></div>`;
+  }).join('');
+  sids.forEach(sid => {
+    const sel = rowsWrap.querySelector(`select[data-speaker-id="${sid}"]`);
+    const savedKey = 'vt_spk_v_' + (activeProject || 'default') + '_' + sid;
+    const val = prevVals[sid] || localStorage.getItem(savedKey) || '';
+    if (sel && val) sel.value = val;
+  });
 }
 
 async function loadSrts() {
   const res = await fetch('/api/srt');
   const data = await res.json();
   const roles = data.roles || {};
+  renderSpeakerVoiceRows(data.speakers || {}, roles);
   const tbody = document.getElementById('srtBody');
   tbody.innerHTML = '';
   const maxLen = Math.max(data.source.length, data.vi.length);
@@ -2078,11 +2177,12 @@ async function loadSrts() {
     const s = data.source[i] || data.vi[i];
     const v = data.vi[i] || s;
     const role = roles[String(i + 1)] || '';
-    const rCol = role === 'M' ? '#38bdf8' : (role === 'F' ? '#f472b6' : '#94a3b8');
+    const rCol = roleColor(role);
+    const tip = (activeSpeakers[role] && activeSpeakers[role].label) || '';
     const tr = document.createElement('tr');
     tr.dataset.start = v.start_ms;
     tr.dataset.end = v.end_ms;
-    tr.innerHTML = `<td>${v.time_label}</td><td><button type="button" class="secondary" data-role="${role}" onclick="cycleRowRole(this)" style="padding:2px 6px;font-size:11px;color:${rCol};">${roleLabel(role)}</button></td><td>${(s.text||'').replace(/</g,'&lt;')}</td><td><input type="text" value="${(v.text||'').replace(/"/g,'&quot;')}" /></td>`;
+    tr.innerHTML = `<td>${v.time_label}</td><td><button type="button" class="secondary" data-role="${role}" title="${tip.replace(/"/g,'&quot;')}" onclick="cycleRowRole(this)" style="padding:2px 6px;font-size:11px;color:${rCol};">${roleLabel(role)}</button></td><td>${(s.text||'').replace(/</g,'&lt;')}</td><td><input type="text" value="${(v.text||'').replace(/"/g,'&quot;')}" /></td>`;
     tbody.appendChild(tr);
   }
   document.getElementById('postInfoText').value = data.post_info || '';
@@ -2292,6 +2392,7 @@ try {
   bindVal('watermarkText', 'vt_wm_text');
   bindVal('watermarkOpacity', 'vt_wm_opacity');
   bindVal('loudnorm', 'vt_loudnorm', true);
+  bindVal('diarizeAudio', 'vt_diarize_audio', true);
   bindVal('detectRoles', 'vt_detect_roles', true);
   bindVal('genPostInfo', 'vt_gen_post_info', true);
   bindVal('multiVoice', 'vt_multi_voice', true);
@@ -2569,18 +2670,28 @@ def make_handler(workdir: Path):
                     return out
 
                 if not pdir:
-                    self._send_json({"source": [], "vi": [], "roles": {}, "post_info": ""})
+                    self._send_json({"source": [], "vi": [], "roles": {}, "speakers": {}, "post_info": ""})
                 else:
+                    speakers_p = pdir / "speakers.json"
+                    speakers_obj = {}
+                    roles_from_sp = {}
+                    if speakers_p.is_file():
+                        try:
+                            sp_data = json.loads(speakers_p.read_text(encoding="utf-8"))
+                            speakers_obj = sp_data.get("speakers") or {}
+                            roles_from_sp = sp_data.get("roles") or {}
+                        except Exception:
+                            speakers_obj = {}
                     roles_p = pdir / "vi.roles.json"
-                    roles_obj = {}
+                    roles_obj = dict(roles_from_sp)
                     if roles_p.is_file():
                         try:
                             roles_obj = json.loads(roles_p.read_text(encoding="utf-8"))
                         except Exception:
-                            roles_obj = {}
+                            pass
                     post_p = pdir / "post_info.txt"
                     post_txt = post_p.read_text(encoding="utf-8") if post_p.is_file() else ""
-                    self._send_json({"source": load_list(pdir / "source.srt"), "vi": load_list(pdir / "vi.srt"), "roles": roles_obj, "post_info": post_txt})
+                    self._send_json({"source": load_list(pdir / "source.srt"), "vi": load_list(pdir / "vi.srt"), "roles": roles_obj, "speakers": speakers_obj, "post_info": post_txt})
                 return
 
             if parsed.path.startswith("/media/"):
@@ -2808,6 +2919,8 @@ def make_handler(workdir: Path):
                         t_cmd += ["--lang", lang]
                     if cfg.get("separateVocals"):
                         t_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
+                    if cfg.get("diarizeAudio"):
+                        t_cmd.append("--diarize")
                     return {"step_key": "transcribe", "job_name": "Tách thoại (Whisper)", "cmd": t_cmd}
 
                 def b_translate(cfg: dict, proj_dir: Path, skip_src_check: bool = False) -> tuple[bool, str, dict | None]:
@@ -2933,6 +3046,11 @@ def make_handler(workdir: Path):
                         tts_env: dict[str, str] = {}
                         if cfg.get("multiVoice"):
                             tts_flags.append("--multi-voice")
+                            sp_voices = cfg.get("speakerVoices")
+                            if isinstance(sp_voices, dict):
+                                clean_sp = {str(k).strip().upper(): str(v).strip() for k, v in sp_voices.items() if str(v).strip()}
+                                if clean_sp:
+                                    tts_flags += ["--speaker-voices", json.dumps(clean_sp, ensure_ascii=False)]
                         if eng in GEMINI_TTS_MODELS:
                             keys = resolve_gemini_keys(cfg.get("apiKey") or "")
                             if not keys:
@@ -3253,6 +3371,36 @@ def make_handler(workdir: Path):
                 self._send_json({"error": "Chưa chọn hoặc tải video nào lên."}, status=400)
                 return
 
+            if parsed.path == "/api/diarize":
+                video_file = find_project_video(pdir)
+                if not video_file or not video_file.exists():
+                    self._send_json({"error": "Chưa có file video trong thư mục này để quét âm thanh."}, status=400)
+                    return
+                srt_cand = (pdir / "source.srt") if (pdir / "source.srt").is_file() else (pdir / "vi.srt")
+                if not srt_cand.is_file():
+                    self._send_json({"error": "Chưa có file source.srt hoặc vi.srt để đối chiếu thời gian thoại."}, status=400)
+                    return
+                d_cmd = [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "diarize.py"),
+                    str(video_file),
+                    "--srt",
+                    str(srt_cand),
+                    "--output",
+                    str(pdir / "speakers.json"),
+                    "--roles-out",
+                    str(pdir / "vi.roles.json"),
+                ]
+                ok = run_pipeline(
+                    [{"step_key": "transcribe", "job_name": "Tách người nói từ Audio (CAM++ ONNX)", "cmd": d_cmd}],
+                    reset_all=False,
+                )
+                self._send_json(
+                    {"ok": ok, "started": ok, "error": "" if ok else "Đang có tác vụ khác chạy."},
+                    status=200 if ok else 409,
+                )
+                return
+
             if parsed.path == "/api/post_info":
                 vi_path = pdir / "vi.srt"
                 srt_src = vi_path if vi_path.is_file() else (pdir / "source.srt")
@@ -3289,7 +3437,11 @@ def make_handler(workdir: Path):
                 vi_path.write_text(format_srt(entries), encoding="utf-8")
                 roles_in = body.get("roles")
                 if isinstance(roles_in, dict):
-                    clean_roles = {str(k): str(v).strip().upper() for k, v in roles_in.items() if str(v).strip().upper() in ("M", "F")}
+                    clean_roles = {
+                        str(k): str(v).strip().upper()
+                        for k, v in roles_in.items()
+                        if re.fullmatch(r"S\d+|M|F", str(v).strip().upper())
+                    }
                     roles_p = pdir / "vi.roles.json"
                     if clean_roles:
                         roles_p.write_text(json.dumps(clean_roles, ensure_ascii=False, indent=2), encoding="utf-8")

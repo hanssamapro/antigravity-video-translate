@@ -243,6 +243,9 @@ _ROLE_PREFIX_RE = re.compile(r"^\s*\[(M|F|Nam|Nữ)\]\s*", flags=re.IGNORECASE)
 
 def _normalize_role(raw_role: object) -> str:
     r = str(raw_role or "").strip().lower()
+    m_spk = re.fullmatch(r"s(\d+)", r)
+    if m_spk:
+        return f"S{int(m_spk.group(1))}"
     if r in ("m", "male", "nam", "man", "boy"):
         return "M"
     if r in ("f", "female", "nu", "nữ", "woman", "girl"):
@@ -490,6 +493,7 @@ def translate_gemini(
     base_rate_pct: int = 5,
     detect_roles: bool = False,
     roles_out: dict[str, str] | None = None,
+    speaker_hints: dict[str, str] | None = None,
 ) -> list[SrtEntry]:
     keys = collect_gemini_keys(api_key, env_file)
     if not keys:
@@ -581,11 +585,14 @@ def translate_gemini(
         items = {}
         for offset, e in enumerate(chunk_entries):
             slot_ms = compute_cue_slot_ms(entries, start_idx + offset)
-            items[str(e.index)] = {
+            obj = {
                 "sec": round(max(0.4, slot_ms / 1000.0), 2),
                 "max_words": max_vi_words_for_slot(slot_ms, max_speed_ratio=max_speed_ratio, base_rate_pct=base_rate_pct),
                 "text": e.text,
             }
+            if speaker_hints and str(e.index) in speaker_hints:
+                obj["speaker"] = speaker_hints[str(e.index)]
+            items[str(e.index)] = obj
         return items
 
     def translate_chunk_with_recovery(
@@ -853,6 +860,7 @@ def main() -> None:
     ap.add_argument("--max-speed-ratio", type=float, default=1.25, help="Target max TTS speed ratio before triggering duration rewrite")
     ap.add_argument("--base-rate-pct", type=int, default=5, help="Expected TTS base rate percent (e.g. 5 for +5%%)")
     ap.add_argument("--detect-roles", action="store_true", help="Detect speaker gender (M/F) per cue into <output>.roles.json")
+    ap.add_argument("--speakers-file", default=None, help="Optional speakers.json from acoustic diarization to preserve real speaker turns")
     ap.add_argument("--post-info", action="store_true", help="Also generate post_info.txt (titles, description, hashtags)")
     ap.add_argument("--post-info-only", action="store_true", help="Only generate post_info.txt from input SRT and exit")
     ap.add_argument("--check-only", action="store_true", help="Only verify Gemini API key(s) and exit")
@@ -883,6 +891,26 @@ def main() -> None:
         print(f"Generated post_info.txt -> {out.parent / 'post_info.txt'}")
         return
 
+    speaker_hints: dict[str, str] = {}
+    has_audio_speakers = False
+    sp_cand = Path(args.speakers_file) if args.speakers_file else (out.parent / "speakers.json")
+    if not sp_cand.is_file():
+        sp_cand = src_path.parent / "speakers.json"
+    if sp_cand.is_file():
+        try:
+            sp_data = json.loads(sp_cand.read_text(encoding="utf-8"))
+            sp_meta = sp_data.get("speakers") or {}
+            sp_roles = sp_data.get("roles") or {}
+            if sp_roles:
+                has_audio_speakers = True
+                for k_idx, sid in sp_roles.items():
+                    meta_s = sp_meta.get(sid) or {}
+                    g_lbl = "Nam" if meta_s.get("gender") == "M" else ("Nữ" if meta_s.get("gender") == "F" else "")
+                    speaker_hints[str(k_idx)] = f"{sid} ({g_lbl})" if g_lbl else str(sid)
+        except Exception:
+            has_audio_speakers = False
+
+    use_text_roles = bool(args.detect_roles and not has_audio_speakers)
     roles_map: dict[str, str] = {}
     if args.backend == "gemini":
         translated = translate_gemini(
@@ -896,8 +924,9 @@ def main() -> None:
             duration_rewrite=not args.no_duration_rewrite,
             max_speed_ratio=args.max_speed_ratio,
             base_rate_pct=args.base_rate_pct,
-            detect_roles=args.detect_roles,
-            roles_out=roles_map if args.detect_roles else None,
+            detect_roles=use_text_roles,
+            roles_out=roles_map if use_text_roles else None,
+            speaker_hints=speaker_hints or None,
         )
     elif args.backend == "google":
         translated = translate_google(entries, args.src, args.dest)
@@ -905,9 +934,10 @@ def main() -> None:
         translated = translate_llm(entries, args.backend, args.model, args.genre, args.base_url, args.custom_prompt, batch_size=args.batch_size)
 
     out.write_text(format_srt(translated), encoding="utf-8")
-    if args.detect_roles and roles_map:
+    if use_text_roles and roles_map:
         out.with_suffix(".roles.json").write_text(json.dumps(roles_map, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"Saved {len(roles_map)} speaker role tags -> {out.with_suffix('.roles.json')}")
+    has_any_roles = bool(roles_map) or out.with_suffix(".roles.json").is_file()
     if args.post_info:
         try:
             emit_progress(98, "Đang tạo Title, Mô tả & Hashtag...")
@@ -923,7 +953,7 @@ def main() -> None:
             "model": args.model,
             "source_mtime": src_path.stat().st_mtime,
             "vi_mtime": out.stat().st_mtime,
-            "has_roles": bool(roles_map),
+            "has_roles": has_any_roles,
         }, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )

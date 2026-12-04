@@ -21,8 +21,8 @@ Khi về nhà mở repo lên, chỉ cần chọn từng mục `[ ]` bên dưới
 - [x] **Tách Vocal 1 lần dùng chung cho cả `transcribe.py` và `dub.py`**
   - Khi bật chế độ video nhạc nền to, chạy `demucs` 1 lần để cache `vocals.wav` + `no_vocals.wav` trong thư mục project.
   - `transcribe.py` nghe trên `vocals.wav` (giảm rớt thoại/nghe nhầm chữ do BGM), sau đó `dub.py` tái sử dụng thẳng `no_vocals.wav` khỏi tách lại lần 2.
-- [x] **Tổng hợp giọng song song + Phân vai Nam/Nữ**
-  - Nâng `dub.py` gọi TTS song song (`Semaphore(4)`) và đọc xen kẽ giọng Nam/Nữ theo `vi.roles.json` (tự nhận diện khi dịch + sửa trực tiếp từng dòng trên bảng phụ đề).
+- [x] **Tổng hợp giọng song song + Tách người nói từ âm thanh gốc (`Speaker Diarization`)**
+  - Phân tích voiceprint từ audio gốc bằng **3D-Speaker CAM++ ONNX** + đo tần số F0 để tự tách `S1, S2, S3...` kể cả 2 người cùng giới (lưu `speakers.json` + `vi.roles.json`), gán giọng riêng từng nhân vật và tổng hợp TTS song song (`dub.py`).
 
 ---
 

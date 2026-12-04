@@ -52,6 +52,9 @@ def main() -> None:
     ap.add_argument("--vad", action="store_true", help="Enable Silero VAD filter (may skip soft/BGM-mixed speech)")
     ap.add_argument("--separate-vocals", action="store_true", help="Separate clean vocals with Demucs (cached for dub.py)")
     ap.add_argument("--stems-dir", default=None, help="Shared Demucs cache directory (default: <video_dir>/stems)")
+    ap.add_argument("--diarize", action="store_true", help="Run acoustic speaker diarization (CAM++ ONNX) from original audio")
+    ap.add_argument("--diarize-threshold", type=float, default=0.46, help="Cosine distance threshold for speaker clustering")
+    ap.add_argument("--max-speakers", type=int, default=6, help="Maximum speaker clusters for diarization")
     args = ap.parse_args()
 
     try:
@@ -119,6 +122,27 @@ def main() -> None:
                 if pct >= last_pct + 3:
                     last_pct = pct
                     emit_progress(pct, f"Đang tách thoại ({seg.end:.1f}s / {total_dur_s:.1f}s · {len(entries)} câu)")
+
+        if args.diarize and entries:
+            try:
+                from diarize import diarize_audio_array, ensure_diarization_model, OnnxSpeakerEmbedder, save_diarization_result
+
+                emit_progress(95, "Đang quét giọng nói gốc để tách người nói (CAM++ ONNX)...")
+                mpath = ensure_diarization_model(progress_cb=lambda msg: emit_progress(95, msg))
+                res = diarize_audio_array(
+                    audio_arr,
+                    entries,
+                    sr=16000,
+                    max_speakers=max(1, args.max_speakers),
+                    distance_threshold=max(0.20, min(0.75, args.diarize_threshold)),
+                    embedder=OnnxSpeakerEmbedder(mpath),
+                )
+                sp_path = out.parent / "speakers.json"
+                roles_path = out.parent / "vi.roles.json"
+                save_diarization_result(res, sp_path, roles_path)
+                print(f"Diarized {len(res.get('speakers') or {})} speaker(s) -> {sp_path}", flush=True)
+            except Exception as exc:
+                print(f"Diarization warning: {exc}", flush=True)
 
     out.write_text(format_srt(entries), encoding="utf-8")
     emit_progress(100, f"Tách xong {len(entries)} câu thoại")
