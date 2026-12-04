@@ -657,13 +657,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .pipe-step.done { color: #86efac; border-color: rgba(34, 197, 94, 0.38); background: rgba(34, 197, 94, 0.1); }
   .pipe-sep { color: #475569; font-size: 11px; user-select: none; }
 
-  .tabbar { display: flex; gap: 6px; border-bottom: 1px solid var(--border-soft); padding-bottom: 7px; margin-bottom: 2px; flex-wrap: wrap; }
-  .tab-btn { height: 30px; padding: 0 11px; font-size: 12px; font-weight: 600; background: #09101f; color: var(--muted); border: 1px solid var(--border); border-radius: 7px; display: inline-flex; align-items: center; gap: 6px; }
-  .tab-btn:hover { background: #172338; color: #e2e8f0; }
-  .tab-btn.active { background: rgba(14, 165, 233, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.55); }
-  .tab-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: rgba(56, 189, 248, 0.22); color: #7dd3fc; display: none; }
-  .tab-pane { display: none; flex-direction: column; gap: 8px; }
-  .tab-pane.active { display: flex; }
+  .studio-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+  .studio-col { background: var(--subpanel); border: 1px solid var(--border-soft); border-radius: 9px; padding: 11px 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; transition: opacity 0.2s ease, border-color 0.2s ease; }
+  .studio-col.dimmed { opacity: 0.45; }
+  .col-note { font-size: 11px; font-weight: 600; color: #fbbf24; display: none; }
+  .studio-col.dimmed .col-note { display: inline-block; }
+  .mode-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .mode-btn { height: 34px; padding: 0 8px; font-size: 12px; font-weight: 600; background: #09101f; color: var(--muted); border: 1px solid var(--border); border-radius: 7px; }
+  .mode-btn:hover { background: #172338; color: #e2e8f0; }
+  .mode-btn.active { background: rgba(22, 163, 74, 0.22); color: #86efac; border-color: rgba(34, 197, 94, 0.65); }
+  .recipe-bar { background: #070d1b; border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 7px; padding: 7px 10px; font-size: 11.5px; color: #bae6fd; line-height: 1.4; }
 
   .status-dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; display: inline-block; flex-shrink: 0; }
   @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
@@ -757,8 +760,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .b-done { background: rgba(34,197,94,0.18); color: #4ade80; }
   .b-error { background: rgba(239,68,68,0.18); color: #f87171; }
 
-  @media (max-width: 1024px) {
-    .grid { grid-template-columns: 1fr; }
+  @media (max-width: 1120px) {
+    .grid, .studio-cols { grid-template-columns: 1fr; }
     .form-4, .form-whisper, .form-3, .form-2 { grid-template-columns: 1fr; }
   }
 </style>
@@ -768,7 +771,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="topbar">
     <h1>Video Translate Studio <span class="pill" id="statusPill">Sẵn sàng</span></h1>
     <div class="run-all-bar">
-      <select id="runAllMode">
+      <select id="runAllMode" onchange="setOutputMode(this.value)">
         <option value="dub" selected>Đầu ra: Lồng tiếng MP4</option>
         <option value="sub">Đầu ra: VietSub MP4</option>
         <option value="audio">Đầu ra: Audio MP3</option>
@@ -1014,8 +1017,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- HÀNG 2 TRÁI: BẢNG PHỤ ĐỀ -->
-    <div class="card">
+    <!-- HÀNG 2 FULL WIDTH: BẢNG PHỤ ĐỀ -->
+    <div class="card full">
       <div class="card-head">
         <h2 class="card-title"><span class="step-tag">03</span> Phụ đề (vi.srt) <span id="srtCountPill" class="pill" style="display:none;"></span> <span id="speakerSummaryPill" class="pill" style="display:none;color:#38bdf8;"></span></h2>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -1025,105 +1028,130 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="secondary" onclick="saveViSrt(false)">Cập nhật vi.srt</button>
         </div>
       </div>
-      <div class="srt-scroll">
+      <div class="srt-scroll" style="max-height:360px;">
         <table class="srt-table">
-          <thead><tr><th style="width:118px">Thời gian</th><th style="width:54px">Vai</th><th style="width:40%">Gốc</th><th>Tiếng Việt</th></tr></thead>
+          <thead><tr><th style="width:125px">Thời gian</th><th style="width:68px">Vai</th><th style="width:42%">Gốc</th><th>Tiếng Việt</th></tr></thead>
           <tbody id="srtBody"></tbody>
         </table>
       </div>
     </div>
 
-    <!-- HÀNG 2 PHẢI: XUẤT & KẾT QUẢ -->
-    <div class="card">
+    <!-- HÀNG 3 FULL WIDTH: CẤU HÌNH XUẤT CHUNG (TẤT CẢ MỤC BẬT SẼ GỘP VÀO 1 FILE XUẤT) -->
+    <div class="card full" id="exportConfigBox">
       <div class="card-head">
-        <h2 class="card-title"><span class="step-tag">04</span> Xuất thành phẩm &amp; Kết quả</h2>
+        <h2 class="card-title"><span class="step-tag">04</span> Cấu hình Xuất thành phẩm <span class="pill" style="color:#7dd3fc;">Dùng chung toàn bộ tùy chọn đang bật bên dưới</span></h2>
       </div>
 
-      <div class="subbox" id="exportConfigBox">
-        <div class="tabbar">
-          <button type="button" class="tab-btn active" data-etab="voice" onclick="switchExportTab('voice')">🎙 Giọng &amp; Vai <span id="badge-voice" class="tab-badge"></span></button>
-          <button type="button" class="tab-btn" data-etab="visual" onclick="switchExportTab('visual')">🎨 Hình ảnh &amp; Khung <span id="badge-visual" class="tab-badge"></span></button>
-          <button type="button" class="tab-btn" data-etab="post" onclick="switchExportTab('post')">🎬 Intro · BGM · Meta <span id="badge-post" class="tab-badge"></span></button>
-        </div>
-
-        <div id="etab-voice" class="tab-pane active">
-          <div class="form-3">
-            <label>Engine giọng đọc
-              <select id="ttsEngine" onchange="toggleTtsFields()">
-                <option value="edge" selected>Edge-TTS (Miễn phí, ổn định)</option>
-                <option value="gemini-lite">Gemini 3.8 Flash-Lite TTS (Voice tự do)</option>
-                <option value="gemini-flash">Gemini 3.8 Flash TTS (Studio Voice tự do)</option>
-              </select>
-            </label>
-            <label id="edgeVoiceWrap">Giọng Edge-TTS
-              <select id="voice">
-                <option value="vi-VN-NamMinhNeural" selected>Nam Minh (Nam)</option>
-                <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
-              </select>
-            </label>
-            <label id="geminiVoiceWrap" style="display:none;">Giọng Gemini TTS
-              <select id="geminiVoice" onchange="toggleTtsFields()">
-                <option value="custom" selected>✨ Tự mô tả giọng (Voice Design)</option>
-                <option value="Kore">Kore (Nữ ấm áp)</option>
-                <option value="Aoede">Aoede (Nữ sáng rõ)</option>
-                <option value="Zephyr">Zephyr (Nữ trẻ trung)</option>
-                <option value="Leda">Leda (Nữ nhẹ nhàng)</option>
-                <option value="Charon">Charon (Nam trầm)</option>
-                <option value="Puck">Puck (Nam năng động)</option>
-                <option value="Fenrir">Fenrir (Nam mạnh mẽ)</option>
-                <option value="Orus">Orus (Nam điềm đạm)</option>
-              </select>
-            </label>
-            <label>Tốc độ
-              <input type="text" id="voiceRate" value="+5%" />
-            </label>
+      <div class="studio-cols">
+        <!-- CỘT 1: GIỌNG ĐỌC & ÂM THANH -->
+        <div id="colVoiceWrap" class="studio-col">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="subbox-title">🎙 Giọng đọc &amp; Âm thanh</span>
+            <span id="voiceColNote" class="col-note">Đang giữ tiếng gốc Video</span>
           </div>
-          <div id="geminiVoiceDesignWrap" style="display:none;flex-direction:column;gap:6px;">
-            <div class="row" style="align-items:flex-end;">
-              <label id="voicePromptLabel" style="flex:2;min-width:180px;">Mô tả chất giọng tự do (Voice Design)
-                <input type="text" id="voicePrompt" placeholder="VD: Giọng nam trầm ấm, kể chuyện điện ảnh chậm rãi, rõ ràng" />
+          <div id="voiceAiInner" style="display:flex;flex-direction:column;gap:8px;">
+            <div class="form-3">
+              <label>Engine giọng
+                <select id="ttsEngine" onchange="toggleTtsFields()">
+                  <option value="edge" selected>Edge-TTS (Miễn phí)</option>
+                  <option value="gemini-lite">Gemini 3.8 Lite TTS</option>
+                  <option value="gemini-flash">Gemini 3.8 Flash TTS</option>
+                </select>
               </label>
-              <label style="flex:1;min-width:120px;">Diễn cảm
-                <input type="text" id="voiceStyle" placeholder="VD: tự nhiên, truyền cảm" />
+              <label id="edgeVoiceWrap">Giọng Edge-TTS
+                <select id="voice">
+                  <option value="vi-VN-NamMinhNeural" selected>Nam Minh (Nam)</option>
+                  <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
+                </select>
               </label>
-              <button class="secondary" type="button" onclick="previewGeminiVoice()">Nghe thử</button>
+              <label id="geminiVoiceWrap" style="display:none;">Giọng Gemini TTS
+                <select id="geminiVoice" onchange="toggleTtsFields()">
+                  <option value="custom" selected>✨ Tự mô tả giọng</option>
+                  <option value="Kore">Kore (Nữ ấm áp)</option>
+                  <option value="Aoede">Aoede (Nữ sáng rõ)</option>
+                  <option value="Zephyr">Zephyr (Nữ trẻ trung)</option>
+                  <option value="Leda">Leda (Nữ nhẹ nhàng)</option>
+                  <option value="Charon">Charon (Nam trầm)</option>
+                  <option value="Puck">Puck (Nam năng động)</option>
+                  <option value="Fenrir">Fenrir (Nam mạnh mẽ)</option>
+                  <option value="Orus">Orus (Nam điềm đạm)</option>
+                </select>
+              </label>
+              <label>Tốc độ
+                <input type="text" id="voiceRate" value="+5%" />
+              </label>
+            </div>
+            <div id="geminiVoiceDesignWrap" style="display:none;flex-direction:column;gap:6px;">
+              <div class="row" style="align-items:flex-end;">
+                <label id="voicePromptLabel" style="flex:2;min-width:150px;">Mô tả giọng (Voice Design)
+                  <input type="text" id="voicePrompt" placeholder="VD: Giọng nam trầm ấm, rõ ràng" />
+                </label>
+                <label style="flex:1;min-width:100px;">Diễn cảm
+                  <input type="text" id="voiceStyle" placeholder="VD: tự nhiên" />
+                </label>
+                <button class="secondary" type="button" onclick="previewGeminiVoice()">Nghe thử</button>
+              </div>
+            </div>
+            <div class="row">
+              <label class="inline-check" style="flex:1 1 155px;" title="Đọc đa giọng theo từng người nói S1/S2/S3 ở bảng phụ đề"><input type="checkbox" id="multiVoice" /> Đa giọng theo nhân vật</label>
+              <label class="inline-check" style="flex:1 1 130px;"><input type="checkbox" id="sepVocals" onchange="syncSepVocals(this.checked)" /> Tách nhạc nền</label>
+            </div>
+            <details id="speakerVoiceBox" style="display:none;border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(9,16,31,0.75);">
+              <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#38bdf8;user-select:none;">🎙 Gán giọng từng nhân vật (<span id="speakerCountBadge">0</span>)</summary>
+              <div id="speakerVoiceRows" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;"></div>
+            </details>
+          </div>
+          <div style="border-top:1px solid var(--border-soft);padding-top:8px;display:flex;flex-direction:column;gap:8px;margin-top:auto;">
+            <div class="form-2">
+              <label>Thay nhạc nền (BGM)
+                <div style="display:flex;gap:4px;">
+                  <select id="bgmMode" style="flex:1;">
+                    <option value="keep">Giữ nhạc gốc / Demucs</option>
+                    <option id="optBgmCustom" value="custom">Thay file nhạc riêng</option>
+                  </select>
+                  <input type="file" id="bgmFileInput" accept="audio/*" style="display:none" onchange="uploadStudioAsset('bgm', this)" />
+                  <button class="secondary" type="button" onclick="document.getElementById('bgmFileInput').click()" title="Tải file nhạc nền MP3/WAV/M4A">Chọn</button>
+                </div>
+              </label>
+              <label>Âm lượng BGM + Âm chuẩn
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="number" id="bgmVolume" value="0.30" min="0.0" max="2.0" step="0.05" style="width:74px;" />
+                  <label class="inline-check" style="flex:1;" title="Chuẩn hóa độ lớn âm thanh EBU R128 (-14 LUFS)"><input type="checkbox" id="loudnorm" /> -14 LUFS</label>
+                </div>
+              </label>
             </div>
           </div>
-          <div class="row">
-            <label class="inline-check" style="flex:1 1 160px;" title="Đọc đa giọng theo từng người nói S1/S2/S3 (hoặc Nam/Nữ) ở bảng phụ đề"><input type="checkbox" id="multiVoice" /> Đa giọng theo nhân vật</label>
-            <label class="inline-check" style="flex:1 1 140px;"><input type="checkbox" id="sepVocals" onchange="syncSepVocals(this.checked)" /> Tách nhạc nền</label>
-            <label class="inline-check" style="flex:1 1 130px;"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
-          </div>
-          <details id="speakerVoiceBox" style="display:none;border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(15,23,42,0.55);">
-            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#38bdf8;user-select:none;">🎙 Gán giọng từng nhân vật (<span id="speakerCountBadge">0</span>)</summary>
-            <div id="speakerVoiceRows" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;"></div>
-          </details>
         </div>
 
-        <div id="etab-visual" class="tab-pane">
+        <!-- CỘT 2: HÌNH ẢNH, KHUNG & THƯƠNG HIỆU -->
+        <div id="colVisualWrap" class="studio-col">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="subbox-title">🎨 Hình ảnh · Khung · Thương hiệu</span>
+            <span class="col-note">Chỉ áp dụng cho Video MP4</span>
+          </div>
           <div class="form-3" style="align-items:end;">
-            <label>Khung hình (Layout)
+            <label>Khung hình
               <select id="layoutMode">
-                <option value="keep">Giữ nguyên tỉ lệ gốc</option>
-                <option value="16x9">Ngang 16:9 (1920×1080)</option>
-                <option value="9x16">Dọc 9:16 (1080×1920)</option>
-                <option value="1x1">Vuông 1:1 (1080×1080)</option>
+                <option value="keep">Giữ tỉ lệ gốc</option>
+                <option value="16x9">16:9 (1920×1080)</option>
+                <option value="9x16">9:16 (1080×1920)</option>
+                <option value="1x1">1:1 (1080×1080)</option>
               </select>
             </label>
-            <label>Cắt viền 4 cạnh (%)
+            <label>Cắt viền (%)
               <input type="number" id="cropPct" value="0" min="0" max="15" step="1" />
             </label>
-            <label class="inline-check"><input type="checkbox" id="autoCrop" /> Tự cắt viền đen</label>
+            <label class="inline-check"><input type="checkbox" id="autoCrop" /> Cắt viền đen</label>
           </div>
           <div class="form-2" style="align-items:end;">
-            <label>Tiêu đề / Hook trên đầu video (tuỳ chọn)
+            <label>Tiêu đề đầu video (tuỳ chọn)
               <input type="text" id="titleBanner" placeholder="VD: Tập 01 · Mở đầu..." />
             </label>
-            <label>Hiện tiêu đề (giây đầu, 0 = cả video)
+            <label>Hiện (giây, 0 = suốt video)
               <input type="number" id="titleSec" value="4.0" min="0" max="120" step="0.5" />
             </label>
           </div>
-          <div class="form-4" style="align-items:end;">
+          <div class="form-2" style="align-items:end;">
             <label>Logo / Watermark
               <div style="display:flex;gap:4px;">
                 <select id="watermarkMode" style="flex:1;">
@@ -1138,6 +1166,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label>Chữ watermark
               <input type="text" id="watermarkText" placeholder="Tên kênh..." />
             </label>
+          </div>
+          <div class="form-3" style="align-items:end;">
             <label>Vị trí góc
               <select id="watermarkPos">
                 <option value="top-right">Trên phải</option>
@@ -1146,21 +1176,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <option value="bottom-left">Dưới trái</option>
               </select>
             </label>
-            <label>Độ mờ (0.1–1)
+            <label>Độ mờ
               <input type="number" id="watermarkOpacity" value="0.75" min="0.1" max="1.0" step="0.05" />
             </label>
-          </div>
-          <div class="form-2">
-            <label>Bộ lọc màu nhanh
+            <label>Bộ lọc màu
               <select id="colorPreset" onchange="applyColorPreset()">
-                <option value="none">Gốc (Không chỉnh)</option>
-                <option value="vivid">Tươi sáng (Vivid)</option>
-                <option value="cinema">Điện ảnh (Cinema)</option>
-                <option value="crisp">Trong &amp; Nét (Crisp)</option>
-                <option value="warm">Ấm áp (Warm)</option>
+                <option value="none">Gốc</option>
+                <option value="vivid">Vivid</option>
+                <option value="cinema">Cinema</option>
+                <option value="crisp">Crisp</option>
+                <option value="warm">Warm</option>
               </select>
             </label>
-            <div style="font-size:11px;color:var(--muted);padding-bottom:8px;">Tinh chỉnh chi tiết từng thông số ở 4 ô bên dưới:</div>
           </div>
           <div class="form-4">
             <label>Sáng
@@ -1169,7 +1196,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label>Tương phản
               <input type="number" id="colContrast" value="1.0" min="0.5" max="2.0" step="0.02" />
             </label>
-            <label>Bão hòa màu
+            <label>Bão hòa
               <input type="number" id="colSaturation" value="1.0" min="0.0" max="2.5" step="0.05" />
             </label>
             <label>Độ nét
@@ -1178,107 +1205,108 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div id="etab-post" class="tab-pane">
+        <!-- CỘT 3: INTRO / OUTRO / METADATA & XUẤT FILE -->
+        <div id="colPackWrap" class="studio-col">
+          <div class="subbox-title">🎬 Đóng gói &amp; Xuất file</div>
           <div class="form-2">
-            <label>Intro (Đầu video) · <a href="#" onclick="previewDemoBumper('intro');return false;" style="color:#38bdf8;text-decoration:none;">Xem demo</a>
+            <label>Intro · <a href="#" onclick="previewDemoBumper('intro');return false;" style="color:#38bdf8;text-decoration:none;">Xem demo</a>
               <div style="display:flex;gap:4px;">
                 <select id="introMode" style="flex:1;">
                   <option value="none">Không ghép</option>
-                  <option value="demo">Demo Studio (2.2s)</option>
-                  <option id="optIntroCustom" value="custom">File riêng đã tải</option>
+                  <option value="demo">Demo (2.2s)</option>
+                  <option id="optIntroCustom" value="custom">File riêng</option>
                 </select>
                 <input type="file" id="introFileInput" accept="video/*" style="display:none" onchange="uploadStudioAsset('intro', this)" />
                 <button class="secondary" type="button" onclick="document.getElementById('introFileInput').click()" title="Tải video Intro riêng">Chọn</button>
               </div>
             </label>
-            <label>Outro (Cuối video) · <a href="#" onclick="previewDemoBumper('outro');return false;" style="color:#38bdf8;text-decoration:none;">Xem demo</a>
+            <label>Outro · <a href="#" onclick="previewDemoBumper('outro');return false;" style="color:#38bdf8;text-decoration:none;">Xem demo</a>
               <div style="display:flex;gap:4px;">
                 <select id="outroMode" style="flex:1;">
                   <option value="none">Không ghép</option>
-                  <option value="demo">Demo Studio (2.2s)</option>
-                  <option id="optOutroCustom" value="custom">File riêng đã tải</option>
+                  <option value="demo">Demo (2.2s)</option>
+                  <option id="optOutroCustom" value="custom">File riêng</option>
                 </select>
                 <input type="file" id="outroFileInput" accept="video/*" style="display:none" onchange="uploadStudioAsset('outro', this)" />
                 <button class="secondary" type="button" onclick="document.getElementById('outroFileInput').click()" title="Tải video Outro riêng">Chọn</button>
               </div>
             </label>
           </div>
-          <div class="form-2">
-            <label>Thay nhạc nền (BGM)
-              <div style="display:flex;gap:4px;">
-                <select id="bgmMode" style="flex:1;">
-                  <option value="keep">Giữ nhạc gốc / Demucs</option>
-                  <option id="optBgmCustom" value="custom">Thay bằng file nhạc riêng</option>
-                </select>
-                <input type="file" id="bgmFileInput" accept="audio/*" style="display:none" onchange="uploadStudioAsset('bgm', this)" />
-                <button class="secondary" type="button" onclick="document.getElementById('bgmFileInput').click()" title="Tải file nhạc nền MP3/WAV/M4A">Chọn</button>
-              </div>
-            </label>
-            <label>Âm lượng BGM thay thế
-              <input type="number" id="bgmVolume" value="0.30" min="0.0" max="2.0" step="0.05" />
-            </label>
-          </div>
           <div class="form-3" style="align-items:end;">
             <label>Keyframe (GOP)
               <select id="keyframeSec">
                 <option value="0">Mặc định</option>
-                <option value="1">Mỗi 1 giây</option>
-                <option value="2">Mỗi 2 giây (Chuẩn Web)</option>
-                <option value="4">Mỗi 4 giây</option>
+                <option value="1">1 giây</option>
+                <option value="2">2 giây (Web)</option>
+                <option value="4">4 giây</option>
               </select>
             </label>
-            <label>Fade đầu/cuối (s)
+            <label>Fade (s)
               <input type="number" id="fadeSec" value="0" min="0" max="2.0" step="0.1" />
             </label>
-            <label class="inline-check" title="Chuẩn hóa độ lớn âm thanh EBU R128 (-14 LUFS)"><input type="checkbox" id="loudnorm" /> Chuẩn -14 LUFS</label>
+            <label class="inline-check"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
           </div>
           <div class="form-3" style="align-items:end;">
-            <label class="inline-check"><input type="checkbox" id="cleanMetadata" checked /> Xóa metadata gốc</label>
-            <label>Tiêu đề (Title)
+            <label class="inline-check"><input type="checkbox" id="cleanMetadata" checked /> Xóa meta gốc</label>
+            <label>Title file
               <input type="text" id="metaTitle" placeholder="VD: Tập 01..." />
             </label>
             <label>Tác giả / Kênh
-              <input type="text" id="metaAuthor" placeholder="Tên kênh của bạn" />
+              <input type="text" id="metaAuthor" placeholder="Tên kênh..." />
             </label>
           </div>
-        </div>
 
-        <div class="form-3" style="padding-top:4px;">
-          <button class="success" data-job-btn="1" onclick="runRenderSub()">VietSub MP4</button>
-          <button class="success" data-job-btn="1" onclick="runDub()">Lồng tiếng MP4</button>
-          <button class="accent-purple" data-job-btn="1" onclick="runDubAudio()">Audio MP3</button>
-        </div>
-        <div id="stepBox-export" class="step-monitor">
-          <div class="step-monitor-head">
-            <div class="step-monitor-left">
-              <span class="status-dot"></span>
-              <span id="stepStage-export" class="step-stage">Chờ</span>
+          <div style="border-top:1px solid var(--border-soft);padding-top:8px;display:flex;flex-direction:column;gap:7px;margin-top:auto;">
+            <div class="mode-tabs">
+              <button type="button" class="mode-btn active" data-omode="dub" onclick="setOutputMode('dub')">🎬 Lồng tiếng MP4</button>
+              <button type="button" class="mode-btn" data-omode="sub" onclick="setOutputMode('sub')">💬 VietSub MP4</button>
+              <button type="button" class="mode-btn" data-omode="audio" onclick="setOutputMode('audio')">🎵 Audio MP3</button>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;">
-              <span id="stepTimer-export" class="pill">00:00</span>
-              <span id="stepPct-export" class="pill">0%</span>
-            </div>
+            <div id="activeRecipeSummary" class="recipe-bar">Sẽ xuất Lồng tiếng MP4 gồm: Edge-TTS · Kèm VietSub · Giữ nguyên hình ảnh</div>
+            <button id="exportMainBtn" class="success" data-job-btn="1" onclick="runSelectedExport()" style="height:38px;font-size:13px;">🚀 Xuất Thành phẩm ngay</button>
           </div>
-          <div class="step-track"><div id="stepFill-export" class="step-fill"></div></div>
-          <pre id="stepLog-export" class="step-log"></pre>
         </div>
       </div>
 
-      <video id="outVideo" controls></video>
-      <audio id="outAudio" controls style="width:100%;display:none;"></audio>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-        <span id="outLink" style="font-size:12px;color:var(--muted);"></span>
+      <div id="stepBox-export" class="step-monitor">
+        <div class="step-monitor-head">
+          <div class="step-monitor-left">
+            <span class="status-dot"></span>
+            <span id="stepStage-export" class="step-stage">Chờ</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span id="stepTimer-export" class="pill">00:00</span>
+            <span id="stepPct-export" class="pill">0%</span>
+          </div>
+        </div>
+        <div class="step-track"><div id="stepFill-export" class="step-fill"></div></div>
+        <pre id="stepLog-export" class="step-log"></pre>
+      </div>
+    </div>
+
+    <!-- HÀNG 4 TRÁI: XEM TRƯỚC KẾT QUẢ -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">05</span> Xem trước &amp; Tải kết quả</h2>
         <a id="outDownload" href="#" style="display:none;font-size:12.5px;color:#38bdf8;font-weight:700;text-decoration:none;">⬇ Tải kết quả</a>
       </div>
-      <details id="postInfoBox" style="border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(15,23,42,0.55);">
-        <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;color:#cbd5e1;user-select:none;">
-          <span>📋 Bài đăng (Title · Mô tả · Hashtag)</span>
-          <span style="display:flex;gap:6px;">
-            <button class="secondary" type="button" onclick="event.preventDefault();generatePostInfoNow()" style="padding:2px 8px;font-size:11px;">✨ Tạo ngay</button>
-            <button class="secondary" type="button" onclick="event.preventDefault();copyPostInfo()" style="padding:2px 8px;font-size:11px;">Copy</button>
-          </span>
-        </summary>
-        <textarea id="postInfoText" rows="5" readonly placeholder="Chưa có gợi ý bài đăng. Tích 'Tạo Title & Hashtag' khi dịch hoặc bấm '✨ Tạo ngay'." style="margin-top:8px;min-height:92px;"></textarea>
+      <video id="outVideo" controls></video>
+      <audio id="outAudio" controls style="width:100%;display:none;"></audio>
+      <span id="outLink" style="font-size:12px;color:var(--muted);">Chưa có file thành phẩm nào được xuất.</span>
+    </div>
+
+    <!-- HÀNG 4 PHẢI: BÀI ĐĂNG MXH -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><span class="step-tag">06</span> Bài đăng MXH (Title · Mô tả · Hashtag)</h2>
+        <div style="display:flex;gap:6px;">
+          <button class="secondary" type="button" onclick="generatePostInfoNow()">✨ Tạo ngay</button>
+          <button class="secondary" type="button" onclick="copyPostInfo()">📋 Copy</button>
+        </div>
+      </div>
+      <details id="postInfoBox" open style="flex:1;display:flex;flex-direction:column;">
+        <summary style="cursor:pointer;font-size:12px;color:var(--muted);user-select:none;margin-bottom:6px;">Nội dung gợi ý tự động lưu vào <code>post_info.txt</code></summary>
+        <textarea id="postInfoText" rows="9" readonly placeholder="Chưa có gợi ý bài đăng. Tích 'Tạo Title & Hashtag' khi dịch hoặc bấm '✨ Tạo ngay'." style="flex:1;min-height:190px;"></textarea>
       </details>
     </div>
 
@@ -2200,52 +2228,70 @@ function renderSpeakerVoiceRows(speakers, roles) {
   });
 }
 
-function switchExportTab(tabId) {
-  ['voice', 'visual', 'post'].forEach(id => {
-    const btn = document.querySelector(`.tab-btn[data-etab="${id}"]`);
-    const pane = document.getElementById('etab-' + id);
-    if (btn) btn.classList.toggle('active', id === tabId);
-    if (pane) pane.classList.toggle('active', id === tabId);
+function setOutputMode(mode) {
+  const m = ['dub', 'sub', 'audio'].includes(mode) ? mode : 'dub';
+  const sel = document.getElementById('runAllMode');
+  if (sel && sel.value !== m) sel.value = m;
+  document.querySelectorAll('.mode-btn[data-omode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.omode === m);
   });
-  try { localStorage.setItem('vt_export_tab', tabId); } catch {}
+  const colVoice = document.getElementById('colVoiceWrap');
+  const colVisual = document.getElementById('colVisualWrap');
+  const aiInner = document.getElementById('voiceAiInner');
+  const voiceNote = document.getElementById('voiceColNote');
+  if (colVoice && aiInner && voiceNote) {
+    const aiActive = (m === 'dub' || m === 'audio');
+    aiInner.style.opacity = aiActive ? '1' : '0.4';
+    voiceNote.style.display = aiActive ? 'none' : 'inline-block';
+  }
+  if (colVisual) {
+    colVisual.classList.toggle('dimmed', m === 'audio');
+  }
+  const expBtn = document.getElementById('exportMainBtn');
+  if (expBtn) {
+    const labels = { dub: '🚀 Xuất Lồng tiếng MP4', sub: '🚀 Xuất VietSub MP4', audio: '🚀 Xuất Audio MP3' };
+    expBtn.textContent = labels[m] || '🚀 Xuất Thành phẩm';
+  }
+  try { localStorage.setItem('vt_run_all_mode', m); } catch {}
+  refreshExportBadges();
 }
 
-function setBadge(id, count) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  if (count > 0) {
-    el.textContent = String(count);
-    el.style.display = 'inline-block';
-  } else {
-    el.style.display = 'none';
-  }
+function runSelectedExport() {
+  const m = document.getElementById('runAllMode').value || 'dub';
+  if (m === 'sub') return runRenderSub();
+  if (m === 'audio') return runDubAudio();
+  return runDub();
 }
 
 function refreshExportBadges() {
-  let vCnt = 0;
-  if (document.getElementById('ttsEngine').value !== 'edge') vCnt++;
-  if (document.getElementById('multiVoice').checked) vCnt++;
-  if (document.getElementById('sepVocals').checked) vCnt++;
-  if (document.getElementById('voicePrompt').value.trim()) vCnt++;
-  if (document.getElementById('voiceStyle').value.trim()) vCnt++;
-  setBadge('badge-voice', vCnt);
-
-  let visCnt = 0;
-  if (document.getElementById('layoutMode').value !== 'keep') visCnt++;
-  if (parseFloat(document.getElementById('cropPct').value || '0') > 0 || document.getElementById('autoCrop').checked) visCnt++;
-  if (document.getElementById('titleBanner').value.trim()) visCnt++;
-  if (document.getElementById('watermarkMode').value !== 'none') visCnt++;
-  if (document.getElementById('colorPreset').value !== 'none' || Math.abs(parseFloat(document.getElementById('colBrightness').value || '0')) > 0.001 || Math.abs(parseFloat(document.getElementById('colContrast').value || '1') - 1) > 0.01) visCnt++;
-  setBadge('badge-visual', visCnt);
-
-  let pCnt = 0;
-  if (document.getElementById('introMode').value !== 'none') pCnt++;
-  if (document.getElementById('outroMode').value !== 'none') pCnt++;
-  if (document.getElementById('bgmMode').value !== 'keep') pCnt++;
-  if (parseFloat(document.getElementById('keyframeSec').value || '0') > 0 || parseFloat(document.getElementById('fadeSec').value || '0') > 0) pCnt++;
-  if (document.getElementById('loudnorm').checked) pCnt++;
-  if (document.getElementById('metaTitle').value.trim() || document.getElementById('metaAuthor').value.trim()) pCnt++;
-  setBadge('badge-post', pCnt);
+  const m = document.getElementById('runAllMode').value || 'dub';
+  const parts = [];
+  if (m === 'dub' || m === 'audio') {
+    const eng = document.getElementById('ttsEngine').value;
+    parts.push(eng === 'edge' ? 'Edge-TTS' : (eng === 'gemini-flash' ? 'Gemini Flash TTS' : 'Gemini Lite TTS'));
+    if (document.getElementById('multiVoice').checked) parts.push('Đa vai');
+    if (m === 'dub' && document.getElementById('sepVocals').checked) parts.push('Tách nhạc gốc');
+  } else {
+    parts.push('Giữ tiếng gốc Video');
+  }
+  if (m === 'dub' && document.getElementById('withSub').checked) parts.push('Kèm VietSub');
+  if (m === 'sub') parts.push('Chữ VietSub');
+  if (document.getElementById('bgmMode').value === 'custom') parts.push('BGM riêng');
+  if (document.getElementById('loudnorm').checked) parts.push('-14 LUFS');
+  if (m !== 'audio') {
+    const lay = document.getElementById('layoutMode').value;
+    if (lay !== 'keep') parts.push('Khung ' + lay.replace('x', ':'));
+    if (parseFloat(document.getElementById('cropPct').value || '0') > 0 || document.getElementById('autoCrop').checked) parts.push('Crop viền');
+    if (document.getElementById('colorPreset').value !== 'none') parts.push('Màu ' + document.getElementById('colorPreset').value);
+    if (document.getElementById('titleBanner').value.trim()) parts.push('Tiêu đề đầu');
+    if (document.getElementById('watermarkMode').value !== 'none') parts.push('Watermark');
+    if (document.getElementById('introMode').value !== 'none') parts.push('Intro');
+    if (document.getElementById('outroMode').value !== 'none') parts.push('Outro');
+    if (parseFloat(document.getElementById('keyframeSec').value || '0') > 0) parts.push('GOP ' + document.getElementById('keyframeSec').value + 's');
+  }
+  const modeTitle = m === 'dub' ? 'Lồng tiếng MP4' : (m === 'sub' ? 'VietSub MP4' : 'Audio MP3');
+  const sumEl = document.getElementById('activeRecipeSummary');
+  if (sumEl) sumEl.textContent = `Sẽ xuất ${modeTitle} gồm: ` + parts.join(' · ');
 }
 
 function setPipeStep(id, label, cls) {
@@ -2526,10 +2572,7 @@ try {
 } catch {}
 toggleTranslateFields();
 toggleTtsFields();
-try {
-  const savedTab = localStorage.getItem('vt_export_tab');
-  if (savedTab && ['voice', 'visual', 'post'].includes(savedTab)) switchExportTab(savedTab);
-} catch {}
+setOutputMode(document.getElementById('runAllMode').value || 'dub');
 const expBox = document.getElementById('exportConfigBox');
 if (expBox) {
   expBox.addEventListener('change', refreshExportBadges);
