@@ -501,3 +501,287 @@ def cleanup_project_temp(
         "freed_bytes": freed_bytes,
         "freed_mb": round(freed_bytes / (1024 * 1024), 2),
     }
+
+
+ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets"
+
+
+def probe_fps(path: Path) -> float:
+    """Detect approximate video frame rate (clamped 15..60 fps, fallback 30)."""
+    proc = subprocess.run(
+        [ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    info = proc.stderr or ""
+    m = re.search(r"Video:.*?,\s*(\d+(?:\.\d+)?)\s*(?:fps|tbr)", info)
+    if m:
+        try:
+            fps = float(m.group(1))
+            if 10.0 <= fps <= 120.0:
+                return min(60.0, max(15.0, fps))
+        except ValueError:
+            pass
+    return 30.0
+
+
+def metadata_ffmpeg_args(
+    clean_metadata: bool = False,
+    title: str = "",
+    author: str = "",
+) -> list[str]:
+    """Build FFmpeg flags for stripping source metadata and writing clean studio tags."""
+    args: list[str] = []
+    if clean_metadata:
+        args.extend(["-map_metadata", "-1", "-map_chapters", "-1"])
+    if (title or "").strip():
+        args.extend(["-metadata", f"title={title.strip()}"])
+    if (author or "").strip():
+        args.extend(["-metadata", f"artist={author.strip()}"])
+    return args
+
+
+def build_custom_bgm_filter(
+    bgm_input_idx: int,
+    total_dur_s: float,
+    bgm_volume: float = 0.30,
+    voice_pad: str | None = None,
+    duck: bool = True,
+    out_pad: str = "[aout]",
+) -> str:
+    """Build FFmpeg audio filter graph to loop/trim custom BGM and optionally duck under speech."""
+    vol = max(0.0, min(3.0, float(bgm_volume)))
+    dur = max(0.2, float(total_dur_s))
+    bgm_norm = (
+        f"[{bgm_input_idx}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+        f"aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"volume={vol:.3f}[bgm_raw]"
+    )
+    if not voice_pad:
+        return bgm_norm.replace("[bgm_raw]", out_pad)
+    if duck:
+        return (
+            f"{bgm_norm};"
+            f"{voice_pad}aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[sc_bgm][v_bgm_mix];"
+            f"[bgm_raw][sc_bgm]sidechaincompress=threshold=0.025:ratio=4:attack=25:release=300[bgm_duck];"
+            f"[bgm_duck][v_bgm_mix]amix=inputs=2:duration=first:normalize=0{out_pad}"
+        )
+    return (
+        f"{bgm_norm};"
+        f"{voice_pad}aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[v_bgm_mix];"
+        f"[bgm_raw][v_bgm_mix]amix=inputs=2:duration=first:normalize=0{out_pad}"
+    )
+
+
+def append_intro_outro_filter(
+    main_v_pad: str,
+    main_a_pad: str | None,
+    main_w: int,
+    main_h: int,
+    main_fps: float,
+    main_dur: float,
+    intro_path: Path | None,
+    outro_path: Path | None,
+    next_input_idx: int,
+) -> tuple[list[str], str, str, str, float]:
+    """Concatenate optional intro/outro around processed main A/V pads inside one filter_complex."""
+    fps_s = f"{round(max(15.0, min(60.0, main_fps)), 3):g}"
+    extra_inputs: list[str] = []
+    parts: list[str] = []
+    concat_inputs: list[str] = []
+    total_dur = max(0.1, float(main_dur))
+    cur_idx = next_input_idx
+
+    def add_bumper(path: Path, tag: str) -> None:
+        nonlocal cur_idx, total_dur
+        _, _, b_dur, b_has_a = probe_video(path)
+        b_dur = max(0.2, float(b_dur or 2.0))
+        extra_inputs.extend(["-i", str(path)])
+        parts.append(
+            f"[{cur_idx}:v]scale={main_w}:{main_h}:force_original_aspect_ratio=decrease,"
+            f"pad={main_w}:{main_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
+            f"fps={fps_s},format=yuv420p,setpts=PTS-STARTPTS[v_{tag}]"
+        )
+        if b_has_a:
+            parts.append(
+                f"[{cur_idx}:a]aresample=44100:async=1:first_pts=0,"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a_{tag}]"
+            )
+        else:
+            parts.append(f"anullsrc=channel_layout=stereo:sample_rate=44100:d={b_dur:.3f}[a_{tag}]")
+        concat_inputs.append(f"[v_{tag}][a_{tag}]")
+        total_dur += b_dur
+        cur_idx += 1
+
+    if intro_path and intro_path.is_file():
+        add_bumper(intro_path, "intro")
+
+    parts.append(f"{main_v_pad}setsar=1,fps={fps_s},format=yuv420p,setpts=PTS-STARTPTS[v_mid]")
+    if main_a_pad:
+        parts.append(
+            f"{main_a_pad}aresample=44100:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a_mid]"
+        )
+    else:
+        parts.append(f"anullsrc=channel_layout=stereo:sample_rate=44100:d={max(0.2, main_dur):.3f}[a_mid]")
+    concat_inputs.append("[v_mid][a_mid]")
+
+    if outro_path and outro_path.is_file():
+        add_bumper(outro_path, "outro")
+
+    seg_count = len(concat_inputs)
+    parts.append("".join(concat_inputs) + f"concat=n={seg_count}:v=1:a=1[vfinal][afinal]")
+    return extra_inputs, ";".join(parts), "[vfinal]", "[afinal]", total_dur
+
+
+def _load_studio_font(size: int, bold: bool = True):
+    from PIL import ImageFont
+
+    candidates = (
+        [
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+            r"C:\Windows\Fonts\tahomabd.ttf",
+        ]
+        if bold
+        else [
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+        ]
+    )
+    for fp in candidates:
+        if Path(fp).is_file():
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def ensure_demo_bumper(kind: str, out_path: Path | None = None, force: bool = False) -> Path:
+    """Generate a clean 2.2s studio demo intro or outro MP4 (1280x720, 30fps, stereo chime)."""
+    import array
+    import math
+    import wave
+    from PIL import Image, ImageDraw
+
+    if kind not in ("intro", "outro"):
+        raise ValueError(f"Unsupported demo bumper kind: {kind}")
+
+    target = Path(out_path) if out_path else (ASSETS_DIR / f"{kind}_demo.mp4")
+    if not force and target.is_file() and target.stat().st_size > 8192:
+        return target
+
+
+def resolve_bumper_path(spec: str | None, kind: str) -> Path | None:
+    """Resolve 'demo' or a custom bumper file path to an existing video Path."""
+    val = (spec or "").strip()
+    if not val or val.lower() in ("none", "off", "0"):
+        return None
+    if val.lower() == "demo":
+        return ensure_demo_bumper(kind)
+    p = Path(val).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Không tìm thấy file {kind}: {val}")
+    return p
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    w, h = 1280, 720
+    dur_s = 2.2
+    img = Image.new("RGB", (w, h), (11, 17, 32))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle dark-navy vignette gradient + cyan accent frame
+    for y in range(h):
+        t = y / max(1, h - 1)
+        r = int(10 + 9 * (1 - abs(t - 0.5) * 2))
+        g = int(16 + 15 * (1 - abs(t - 0.5) * 2))
+        b = int(32 + 24 * (1 - abs(t - 0.5) * 2))
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+
+    draw.rounded_rectangle([80, 64, w - 80, h - 64], radius=28, outline=(34, 211, 238), width=3)
+    draw.rounded_rectangle([94, 78, w - 94, h - 78], radius=22, outline=(30, 58, 95), width=1)
+
+    font_tag = _load_studio_font(24, bold=True)
+    font_main = _load_studio_font(62 if kind == "intro" else 56, bold=True)
+    font_sub = _load_studio_font(28, bold=False)
+
+    tag_text = "PRESENTS" if kind == "intro" else "END OF EPISODE"
+    main_text = "VIDEO TRANSLATE STUDIO" if kind == "intro" else "CẢM ƠN ĐÃ XEM VIDEO"
+    sub_text = "Phụ đề Việt ngữ · Lồng tiếng AI" if kind == "intro" else "Đăng ký kênh & bật thông báo để xem tập tiếp theo"
+
+    def draw_centered(text: str, cy: int, font, fill) -> None:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        draw.text(((w - tw) / 2, cy - th / 2), text, font=font, fill=fill)
+
+    draw_centered(tag_text, 235, font_tag, (34, 211, 238))
+    draw_centered(main_text, 330, font_main, (241, 245, 249))
+    draw.rounded_rectangle([w // 2 - 140, 396, w // 2 + 140, 402], radius=3, fill=(34, 211, 238))
+    draw_centered(sub_text, 455, font_sub, (148, 163, 184))
+
+    # Synthesize gentle ambient studio chime (rising fifth for intro, resolving fourth for outro)
+    sr = 44100
+    n_samples = int(sr * dur_s)
+    freqs = (261.63, 392.00, 523.25) if kind == "intro" else (392.00, 329.63, 261.63)
+    pcm = array.array("h", [0]) * (n_samples * 2)
+    for i in range(n_samples):
+        t = i / sr
+        env_in = min(1.0, t / 0.18)
+        env_out = min(1.0, max(0.0, (dur_s - t) / 0.65))
+        env = env_in * env_out
+        sig = (
+            0.42 * math.sin(2.0 * math.pi * freqs[0] * t)
+            + 0.30 * math.sin(2.0 * math.pi * freqs[1] * max(0.0, t - 0.12)) * (1.0 if t >= 0.12 else 0.0)
+            + 0.22 * math.sin(2.0 * math.pi * freqs[2] * max(0.0, t - 0.28)) * (1.0 if t >= 0.28 else 0.0)
+        )
+        val = max(-32767, min(32767, int(sig * env * 5200)))
+        pcm[i * 2] = val
+        pcm[i * 2 + 1] = val
+
+    tmp_out = target.with_name(f".{target.stem}.tmp.mp4")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            png_p = td / "slate.png"
+            wav_p = td / "chime.wav"
+            img.save(png_p)
+            with wave.open(str(wav_p), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            subprocess.run(
+                [
+                    ffmpeg_exe(), "-y", "-loglevel", "error",
+                    "-loop", "1", "-t", f"{dur_s:.2f}", "-i", str(png_p),
+                    "-i", str(wav_p),
+                    "-vf", f"fade=t=in:st=0:d=0.45,fade=t=out:st={dur_s - 0.45:.2f}:d=0.45,fps=30,format=yuv420p",
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart",
+                    str(tmp_out),
+                ],
+                check=True,
+            )
+            tmp_out.replace(target)
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+    return target
+
+
+def resolve_bumper_path(spec: str | None, kind: str) -> Path | None:
+    """Resolve 'demo' or a custom bumper file path to an existing video Path."""
+    val = (spec or "").strip()
+    if not val or val.lower() in ("none", "off", "0"):
+        return None
+    if val.lower() == "demo":
+        return ensure_demo_bumper(kind)
+    p = Path(val).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Không tìm thấy file {kind}: {val}")
+    return p

@@ -9,12 +9,18 @@ import tempfile
 from pathlib import Path
 
 from common import (
+    append_intro_outro_filter,
     build_ass,
+    build_custom_bgm_filter,
     emit_progress,
+    ensure_demucs_stems,
     ffmpeg_exe,
+    metadata_ffmpeg_args,
     parse_mask_box,
     parse_srt,
+    probe_fps,
     probe_video,
+    resolve_bumper_path,
     run_video_render_with_fallback,
 )
 
@@ -132,6 +138,15 @@ def main() -> None:
     ap.add_argument("--margin-v", type=int, default=None, help="Override bottom margin in px")
     ap.add_argument("--crf", type=int, default=20, help="Video quality (CRF/CQ, lower = sharper)")
     ap.add_argument("--encoder", default="auto", choices=["auto", "nvenc", "libx264"], help="Video encoder (auto prefers h264_nvenc with libx264 fallback)")
+    ap.add_argument("--intro", default=None, help="Intro video path or 'demo'")
+    ap.add_argument("--outro", default=None, help="Outro video path or 'demo'")
+    ap.add_argument("--bgm-file", default=None, help="Replacement background music file (mp3/wav/m4a)")
+    ap.add_argument("--bgm-volume", type=float, default=0.30, help="Volume scale for replacement BGM")
+    ap.add_argument("--separate-vocals", action="store_true", help="Keep original vocals via Demucs when replacing BGM")
+    ap.add_argument("--stems-dir", default=None, help="Shared Demucs cache directory")
+    ap.add_argument("--clean-metadata", action="store_true", help="Strip upstream metadata tags before export")
+    ap.add_argument("--meta-title", default="", help="Optional clean metadata title")
+    ap.add_argument("--meta-author", default="", help="Optional clean metadata artist/channel")
     args = ap.parse_args()
 
     video = Path(args.video).resolve()
@@ -143,10 +158,14 @@ def main() -> None:
     if not entries:
         sys.exit(f"No subtitle entries in {srt_path}")
 
-    width, height, dur_s, _ = probe_video(video)
+    width, height, dur_s, has_audio = probe_video(video)
     if dur_s <= 0:
         dur_s = (entries[-1].end_ms / 1000.0) + 1.0
     ass_text = build_ass(entries, width, height, args.font, args.font_size, args.margin_v)
+    intro_path = resolve_bumper_path(args.intro, "intro")
+    outro_path = resolve_bumper_path(args.outro, "outro")
+    bgm_path = Path(args.bgm_file).resolve() if (args.bgm_file and Path(args.bgm_file).is_file()) else None
+    meta_args = metadata_ffmpeg_args(args.clean_metadata, args.meta_title, args.meta_author)
 
     tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix}")
     with tempfile.TemporaryDirectory() as tmp:
@@ -164,23 +183,58 @@ def main() -> None:
             mask_dir=tmp_dir,
         )
         cmd_prefix = [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(video)]
-        if "[v]" in vf:
-            cmd_prefix += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
+        next_idx = 1
+        af = ""
+        if bgm_path:
+            if args.separate_vocals and has_audio:
+                emit_progress(3, "Đang tách vocal gốc (Demucs cache) để giữ thoại khi thay BGM...")
+                stems_dir = Path(args.stems_dir) if args.stems_dir else None
+                vocals_wav, _ = ensure_demucs_stems(video, cache_dir=stems_dir)
+                cmd_prefix += ["-i", str(vocals_wav), "-stream_loop", "-1", "-i", str(bgm_path)]
+                af = build_custom_bgm_filter(2, dur_s, args.bgm_volume, voice_pad="[1:a]", duck=True, out_pad="[aout]")
+                next_idx = 3
+            else:
+                cmd_prefix += ["-stream_loop", "-1", "-i", str(bgm_path)]
+                af = build_custom_bgm_filter(1, dur_s, args.bgm_volume, voice_pad=None, out_pad="[aout]")
+                next_idx = 2
+
+        total_dur_s = dur_s
+        if intro_path or outro_path:
+            if "[v]" not in vf:
+                vf = f"[0:v]{vf}[v]"
+            main_a_pad = "[aout]" if af else ("[0:a]" if has_audio else None)
+            extra_in, concat_fc, out_v, out_a, total_dur_s = append_intro_outro_filter(
+                "[v]", main_a_pad, width, height, probe_fps(video), dur_s, intro_path, outro_path, next_idx
+            )
+            cmd_prefix += extra_in
+            fc = ";".join(part for part in (vf, af, concat_fc) if part)
+            cmd_prefix += ["-filter_complex", fc, "-map", out_v, "-map", out_a]
+            tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        elif af:
+            if "[v]" not in vf:
+                vf = f"[0:v]{vf}[v]"
+            cmd_prefix += ["-filter_complex", f"{vf};{af}", "-map", "[v]", "-map", "[aout]"]
+            tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
         else:
-            cmd_prefix += ["-vf", vf]
+            if "[v]" in vf:
+                cmd_prefix += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
+            else:
+                cmd_prefix += ["-vf", vf]
+            tail = [*meta_args, "-c:a", "copy", "-movflags", "+faststart"]
+
         emit_progress(5, "Bắt đầu ghép phụ đề VietSub...")
         try:
             run_video_render_with_fallback(
                 cmd_prefix,
                 tmp_out,
-                dur_s,
+                total_dur_s,
                 cwd=tmp_dir,
                 pct_start=5,
                 pct_end=99,
                 label="Render VietSub",
                 crf=args.crf,
                 encoder=args.encoder,
-                tail_args=["-c:a", "copy", "-movflags", "+faststart"],
+                tail_args=tail,
             )
             os.replace(str(tmp_out), str(out))
         finally:

@@ -17,7 +17,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
-from common import SrtEntry, cleanup_project_temp, ffmpeg_exe, format_srt, parse_srt, probe_video
+from common import SrtEntry, cleanup_project_temp, ensure_demo_bumper, ffmpeg_exe, format_srt, parse_srt, probe_video
 from translate_srt import check_gemini_keys, collect_gemini_keys, mask_key, parse_api_keys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -59,6 +59,7 @@ JOB_STATE = {
 PROGRESS_RE = re.compile(r"^\[PROGRESS\s+(\d+)%\]\s*(.*)$")
 GEMINI_CHECK_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, bool, str]] = {}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 OUT_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a"}
 
 
@@ -948,6 +949,59 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="sepVocals" onchange="syncSepVocals(this.checked)" /> Tách nhạc nền</label>
           <label class="inline-check" style="flex:1;"><input type="checkbox" id="withSub" checked /> Kèm VietSub</label>
         </div>
+        <details style="border:1px solid var(--border);border-radius:8px;padding:7px 10px;background:rgba(15,23,42,0.55);margin:6px 0;">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:#cbd5e1;user-select:none;">⚙ Hậu kỳ xuất (Intro / Outro · Thay BGM · Metadata)</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <div class="form-2">
+              <label>Intro (Đầu video) · <a href="#" onclick="previewDemoBumper('intro');return false;" style="color:#38bdf8;text-decoration:none;">Xem demo</a>
+                <div style="display:flex;gap:4px;">
+                  <select id="introMode" style="flex:1;">
+                    <option value="none">Không ghép</option>
+                    <option value="demo">Demo Studio (2.2s)</option>
+                    <option id="optIntroCustom" value="custom">File riêng đã tải</option>
+                  </select>
+                  <input type="file" id="introFileInput" accept="video/*" style="display:none" onchange="uploadStudioAsset('intro', this)" />
+                  <button class="secondary" type="button" onclick="document.getElementById('introFileInput').click()" title="Tải video Intro riêng">Chọn</button>
+                </div>
+              </label>
+              <label>Outro (Cuối video) · <a href="#" onclick="previewDemoBumper('outro');return false;" style="color:#38bdf8;text-decoration:none;">Xem demo</a>
+                <div style="display:flex;gap:4px;">
+                  <select id="outroMode" style="flex:1;">
+                    <option value="none">Không ghép</option>
+                    <option value="demo">Demo Studio (2.2s)</option>
+                    <option id="optOutroCustom" value="custom">File riêng đã tải</option>
+                  </select>
+                  <input type="file" id="outroFileInput" accept="video/*" style="display:none" onchange="uploadStudioAsset('outro', this)" />
+                  <button class="secondary" type="button" onclick="document.getElementById('outroFileInput').click()" title="Tải video Outro riêng">Chọn</button>
+                </div>
+              </label>
+            </div>
+            <div class="form-2">
+              <label>Thay nhạc nền (BGM)
+                <div style="display:flex;gap:4px;">
+                  <select id="bgmMode" style="flex:1;">
+                    <option value="keep">Giữ nhạc gốc / Demucs</option>
+                    <option id="optBgmCustom" value="custom">Thay bằng file nhạc riêng</option>
+                  </select>
+                  <input type="file" id="bgmFileInput" accept="audio/*" style="display:none" onchange="uploadStudioAsset('bgm', this)" />
+                  <button class="secondary" type="button" onclick="document.getElementById('bgmFileInput').click()" title="Tải file nhạc nền MP3/WAV/M4A">Chọn</button>
+                </div>
+              </label>
+              <label>Âm lượng BGM thay thế
+                <input type="number" id="bgmVolume" value="0.30" min="0.0" max="2.0" step="0.05" />
+              </label>
+            </div>
+            <div class="form-3" style="align-items:end;">
+              <label class="inline-check" style="padding-bottom:6px;"><input type="checkbox" id="cleanMetadata" checked /> Xóa metadata gốc</label>
+              <label>Tiêu đề (Title)
+                <input type="text" id="metaTitle" placeholder="VD: Tập 01..." />
+              </label>
+              <label>Tác giả / Kênh
+                <input type="text" id="metaAuthor" placeholder="Tên kênh của bạn" />
+              </label>
+            </div>
+          </div>
+        </details>
         <div class="form-3">
           <button class="success" data-job-btn="1" onclick="runRenderSub()">VietSub MP4</button>
           <button class="success" data-job-btn="1" onclick="runDub()">Lồng tiếng MP4</button>
@@ -1372,6 +1426,64 @@ async function ensureViSrtSynced() {
   return true;
 }
 
+function collectExportOpts() {
+  return {
+    introMode: document.getElementById('introMode').value,
+    outroMode: document.getElementById('outroMode').value,
+    bgmMode: document.getElementById('bgmMode').value,
+    bgmVolume: parseFloat(document.getElementById('bgmVolume').value || '0.30'),
+    cleanMetadata: document.getElementById('cleanMetadata').checked,
+    metaTitle: document.getElementById('metaTitle').value.trim(),
+    metaAuthor: document.getElementById('metaAuthor').value.trim()
+  };
+}
+
+function previewDemoBumper(kind) {
+  const vidEl = document.getElementById('outVideo');
+  const audEl = document.getElementById('outAudio');
+  const dlEl = document.getElementById('outDownload');
+  const url = '/api/demo_asset?kind=' + encodeURIComponent(kind) + '&_=' + Date.now();
+  audEl.pause();
+  audEl.style.display = 'none';
+  vidEl.style.display = 'block';
+  vidEl.src = url;
+  vidEl.load();
+  vidEl.play().catch(() => {});
+  dlEl.href = url + '&download=1';
+  dlEl.style.display = 'inline-block';
+  document.getElementById('outLink').textContent = 'Xem trước ' + kind.toUpperCase() + ' Demo (1280×720 · 2.2s)';
+}
+
+async function uploadStudioAsset(kind, inputEl) {
+  const f = inputEl.files[0];
+  if (!f) return;
+  try {
+    const r = await fetch('/api/upload_asset?kind=' + encodeURIComponent(kind), {
+      method: 'POST',
+      headers: { 'X-Filename': encodeURIComponent(f.name) },
+      body: f
+    });
+    const data = await r.json();
+    if (!data || !data.ok) {
+      alert((data && data.error) || 'Không tải lên được file.');
+      return;
+    }
+    if (kind === 'intro') {
+      document.getElementById('introMode').value = 'custom';
+      localStorage.setItem('vt_intro_mode', 'custom');
+    } else if (kind === 'outro') {
+      document.getElementById('outroMode').value = 'custom';
+      localStorage.setItem('vt_outro_mode', 'custom');
+    } else if (kind === 'bgm') {
+      document.getElementById('bgmMode').value = 'custom';
+      localStorage.setItem('vt_bgm_mode', 'custom');
+    }
+    alert('Đã tải ' + kind.toUpperCase() + ': ' + data.filename);
+  } finally {
+    inputEl.value = '';
+  }
+}
+
 async function runRenderSub() {
   if (!(await ensureViSrtSynced())) return;
   postJson('/api/render_sub', {
@@ -1379,7 +1491,9 @@ async function runRenderSub() {
     model: document.getElementById('geminiModel').value,
     apiKey: document.getElementById('geminiKey').value.trim(),
     maskMode: document.getElementById('maskMode').value,
-    maskBox: document.getElementById('maskBox').value
+    maskBox: document.getElementById('maskBox').value,
+    separateVocals: document.getElementById('sepVocals').checked,
+    ...collectExportOpts()
   });
 }
 
@@ -1394,7 +1508,8 @@ async function runDub() {
     separateVocals: document.getElementById('sepVocals').checked,
     withSub: document.getElementById('withSub').checked,
     maskMode: document.getElementById('maskMode').value,
-    maskBox: document.getElementById('maskBox').value
+    maskBox: document.getElementById('maskBox').value,
+    ...collectExportOpts()
   });
 }
 
@@ -1405,7 +1520,8 @@ async function runDubAudio() {
     model: document.getElementById('geminiModel').value,
     apiKey: document.getElementById('geminiKey').value.trim(),
     voice: document.getElementById('voice').value,
-    rate: document.getElementById('voiceRate').value
+    rate: document.getElementById('voiceRate').value,
+    ...collectExportOpts()
   });
 }
 
@@ -1431,7 +1547,8 @@ function runAll(fromStep = 'transcribe') {
     separateVocals: document.getElementById('sepVocals').checked,
     withSub: document.getElementById('withSub').checked,
     maskMode: document.getElementById('maskMode').value,
-    maskBox: document.getElementById('maskBox').value
+    maskBox: document.getElementById('maskBox').value,
+    ...collectExportOpts()
   });
 }
 
@@ -1579,6 +1696,13 @@ setInterval(async () => {
       }
     }
 
+    if (st.custom_assets) {
+      const ca = st.custom_assets;
+      document.getElementById('optIntroCustom').textContent = ca.intro ? ('File riêng (' + ca.intro + ')') : 'File riêng (chưa tải)';
+      document.getElementById('optOutroCustom').textContent = ca.outro ? ('File riêng (' + ca.outro + ')') : 'File riêng (chưa tải)';
+      document.getElementById('optBgmCustom').textContent = ca.bgm ? ('File riêng (' + ca.bgm + ')') : 'File riêng (chưa tải)';
+    }
+
     syncProjectsDropdown(st.projects || [], st.project || '');
     if (st.project && st.project !== activeProject) {
       activeProject = st.project;
@@ -1646,6 +1770,24 @@ try {
   document.getElementById('customPrompt').addEventListener('input', e => localStorage.setItem('vt_custom_prompt', e.target.value));
   document.getElementById('runAllMode').addEventListener('change', e => localStorage.setItem('vt_run_all_mode', e.target.value));
   document.getElementById('maskMode').addEventListener('change', e => localStorage.setItem('vt_mask_mode', e.target.value));
+  const restoreSel = (id, key) => {
+    const v = localStorage.getItem(key);
+    const el = document.getElementById(id);
+    if (v && el && Array.from(el.options).some(o => o.value === v)) el.value = v;
+    if (el) el.addEventListener('change', e => localStorage.setItem(key, e.target.value));
+  };
+  restoreSel('introMode', 'vt_intro_mode');
+  restoreSel('outroMode', 'vt_outro_mode');
+  restoreSel('bgmMode', 'vt_bgm_mode');
+  const savedVol = localStorage.getItem('vt_bgm_vol');
+  if (savedVol !== null) document.getElementById('bgmVolume').value = savedVol;
+  document.getElementById('bgmVolume').addEventListener('input', e => localStorage.setItem('vt_bgm_vol', e.target.value));
+  const savedCleanMeta = localStorage.getItem('vt_clean_meta');
+  if (savedCleanMeta !== null) document.getElementById('cleanMetadata').checked = savedCleanMeta === '1';
+  document.getElementById('cleanMetadata').addEventListener('change', e => localStorage.setItem('vt_clean_meta', e.target.checked ? '1' : '0'));
+  const savedAuthor = localStorage.getItem('vt_meta_author');
+  if (savedAuthor !== null) document.getElementById('metaAuthor').value = savedAuthor;
+  document.getElementById('metaAuthor').addEventListener('input', e => localStorage.setItem('vt_meta_author', e.target.value));
 } catch {}
 toggleTranslateFields();
 </script>
@@ -1656,8 +1798,39 @@ toggleTranslateFields();
 
 def make_handler(workdir: Path):
     workdir.mkdir(parents=True, exist_ok=True)
+    studio_assets_dir = workdir / ".studio_assets"
+    studio_assets_dir.mkdir(parents=True, exist_ok=True)
     temp_dir = Path(tempfile.gettempdir()) / "video-translate-ui"
     temp_dir.mkdir(parents=True, exist_ok=True)
+
+    def find_studio_asset(kind: str) -> Path | None:
+        meta_f = studio_assets_dir / f"{kind}.json"
+        if meta_f.is_file():
+            try:
+                stored = json.loads(meta_f.read_text(encoding="utf-8")).get("stored") or ""
+                p = studio_assets_dir / stored
+                if stored and p.is_file():
+                    return p
+            except Exception:
+                pass
+        hits = sorted(studio_assets_dir.glob(f"custom_{kind}.*"))
+        return hits[0] if hits else None
+
+    def get_studio_asset_names() -> dict[str, str]:
+        out_names: dict[str, str] = {}
+        for kind in ("intro", "outro", "bgm"):
+            p = find_studio_asset(kind)
+            label = ""
+            if p:
+                label = p.name
+                meta_f = studio_assets_dir / f"{kind}.json"
+                if meta_f.is_file():
+                    try:
+                        label = json.loads(meta_f.read_text(encoding="utf-8")).get("name") or label
+                    except Exception:
+                        pass
+            out_names[kind] = label
+        return out_names
 
     def find_project_video(pdir: Path) -> Path | None:
         vids = [p for p in pdir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stem == "source"]
@@ -1813,6 +1986,7 @@ def make_handler(workdir: Path):
                 vid = find_project_video(pdir) if pdir else None
                 payload["has_gemini_key"] = bool(keys)
                 payload["gemini_key_count"] = len(keys)
+                payload["custom_assets"] = get_studio_asset_names()
                 payload["projects"] = projects
                 payload["project"] = current["slug"]
                 payload["video"] = ""
@@ -1925,7 +2099,36 @@ def make_handler(workdir: Path):
                             rem -= len(chunk)
                 return
 
+            if parsed.path == "/api/demo_asset":
+                qs = urllib.parse.parse_qs(parsed.query)
+                kind = qs.get("kind", ["intro"])[0]
+                if kind not in ("intro", "outro"):
+                    self.send_error(400, "Invalid kind")
+                    return
+                demo_p = ensure_demo_bumper(kind)
+                fsize = demo_p.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(fsize))
+                if qs.get("download", ["0"])[0] == "1":
+                    self.send_header("Content-Disposition", f'attachment; filename="{demo_p.name}"')
+                self.end_headers()
+                self.wfile.write(demo_p.read_bytes())
+                return
+
             self.send_error(404)
+
+        def _stream_upload_to_file(self, dest: Path) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            with open(dest, "wb") as f:
+                rem = length
+                while rem > 0:
+                    chunk = self.rfile.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    rem -= len(chunk)
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
@@ -1939,15 +2142,7 @@ def make_handler(workdir: Path):
                 pdir = workdir / slug
                 pdir.mkdir(parents=True, exist_ok=True)
                 dest = pdir / f"source{ext}"
-                length = int(self.headers.get("Content-Length", "0"))
-                with open(dest, "wb") as f:
-                    rem = length
-                    while rem > 0:
-                        chunk = self.rfile.read(min(65536, rem))
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        rem -= len(chunk)
+                self._stream_upload_to_file(dest)
                 (pdir / ".project.json").write_text(json.dumps({"name": orig_name}, ensure_ascii=False), encoding="utf-8")
                 for stale in (pdir / "source.srt", pdir / "vi.srt", pdir / ".srt_meta.json"):
                     if stale.exists():
@@ -1959,6 +2154,29 @@ def make_handler(workdir: Path):
                     if not JOB_STATE["running"]:
                         JOB_STATE["steps"] = empty_steps()
                 self._send_json({"ok": True, "project": slug, "video": orig_name, "video_rel": f"{slug}/{dest.name}", "projects": list_projects()})
+                return
+
+            if parsed.path == "/api/upload_asset":
+                qs = urllib.parse.parse_qs(parsed.query)
+                kind = (qs.get("kind", [""])[0] or "").strip().lower()
+                if kind not in ("intro", "outro", "bgm"):
+                    self._send_json({"ok": False, "error": "Loại tài nguyên không hợp lệ."}, status=400)
+                    return
+                fname = urllib.parse.unquote(self.headers.get("X-Filename", f"{kind}.bin"))
+                orig_name = Path(fname).name or f"{kind}.bin"
+                ext = Path(orig_name).suffix.lower()
+                allowed = AUDIO_EXTS if kind == "bgm" else VIDEO_EXTS
+                if ext not in allowed:
+                    self._send_json({"ok": False, "error": f"Định dạng {ext or '(trống)'} không được hỗ trợ cho {kind}."}, status=400)
+                    return
+                for old in studio_assets_dir.glob(f"custom_{kind}.*"):
+                    old.unlink(missing_ok=True)
+                dest = studio_assets_dir / f"custom_{kind}{ext}"
+                self._stream_upload_to_file(dest)
+                (studio_assets_dir / f"{kind}.json").write_text(
+                    json.dumps({"name": orig_name, "stored": dest.name}, ensure_ascii=False), encoding="utf-8"
+                )
+                self._send_json({"ok": True, "kind": kind, "filename": orig_name, "stored": dest.name})
                 return
 
             body = self._read_json()
@@ -2132,22 +2350,62 @@ def make_handler(workdir: Path):
                     if not ok_r or srt_file is None:
                         return False, msg_r, None
                 raw_rate = (cfg.get("rate") or "").strip() or "+0%"
+
+                def resolve_post_flags(for_audio_only: bool = False) -> tuple[bool, str, list[str]]:
+                    flags: list[str] = []
+                    if not for_audio_only:
+                        for kind, cli_flag in (("intro", "--intro"), ("outro", "--outro")):
+                            mode_val = (cfg.get(f"{kind}Mode") or "none").strip().lower()
+                            if mode_val == "demo":
+                                flags += [cli_flag, "demo"]
+                            elif mode_val == "custom":
+                                apath = find_studio_asset(kind)
+                                if not apath:
+                                    return False, f"Chưa tải file {kind.upper()} riêng! Hãy bấm nút 'Chọn' hoặc chuyển sang 'Demo Studio'.", []
+                                flags += [cli_flag, str(apath)]
+                        if (cfg.get("bgmMode") or "keep").strip().lower() == "custom":
+                            bgm_p = find_studio_asset("bgm")
+                            if not bgm_p:
+                                return False, "Chưa tải file nhạc nền (BGM) riêng! Hãy bấm nút 'Chọn' để tải file MP3/WAV.", []
+                            try:
+                                bvol = max(0.0, min(2.0, float(cfg.get("bgmVolume", 0.30))))
+                            except (TypeError, ValueError):
+                                bvol = 0.30
+                            flags += ["--bgm-file", str(bgm_p), "--bgm-volume", f"{bvol:.2f}"]
+                    if cfg.get("cleanMetadata"):
+                        flags.append("--clean-metadata")
+                    if (cfg.get("metaTitle") or "").strip():
+                        flags += ["--meta-title", cfg["metaTitle"].strip()]
+                    if (cfg.get("metaAuthor") or "").strip():
+                        flags += ["--meta-author", cfg["metaAuthor"].strip()]
+                    return True, "OK", flags
+
                 if mode == "audio":
+                    ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=True)
+                    if not ok_f:
+                        return False, msg_f, None
                     out_file = proj_dir / "dubbed_voice.mp3"
                     vid_arg = str(video_file) if video_file and video_file.exists() else "-"
                     e_cmd = [
                         sys.executable, str(SCRIPTS_DIR / "dub.py"), vid_arg, str(srt_file),
                         "--audio-only", "--output", str(out_file),
                         "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate,
+                        *post_flags,
                     ]
                     return True, "OK", {"step_key": "export", "job_name": "Xuất Audio MP3", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed_voice.mp3"}
                 if not video_file or not video_file.exists():
                     return False, "Chưa có file video trong thư mục này.", None
+                ok_f, msg_f, post_flags = resolve_post_flags(for_audio_only=False)
+                if not ok_f:
+                    return False, msg_f, None
                 if mode == "sub":
                     out_file = proj_dir / "vietsub.mp4"
                     e_cmd = [sys.executable, str(SCRIPTS_DIR / "render_sub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--mask-mode", cfg.get("maskMode", "none")]
                     if cfg.get("maskBox"):
                         e_cmd += ["--mask-box", cfg["maskBox"]]
+                    if cfg.get("separateVocals"):
+                        e_cmd += ["--separate-vocals", "--stems-dir", str(proj_dir / "stems")]
+                    e_cmd += post_flags
                     return True, "OK", {"step_key": "export", "job_name": "Xuất VietSub MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/vietsub.mp4"}
                 out_file = proj_dir / "dubbed.mp4"
                 e_cmd = [sys.executable, str(SCRIPTS_DIR / "dub.py"), str(video_file), str(srt_file), "--output", str(out_file), "--voice", cfg.get("voice", "vi-VN-NamMinhNeural"), "--rate", raw_rate]
@@ -2157,6 +2415,7 @@ def make_handler(workdir: Path):
                     e_cmd += ["--with-sub", "--mask-mode", cfg.get("maskMode", "none")]
                     if cfg.get("maskBox"):
                         e_cmd += ["--mask-box", cfg["maskBox"]]
+                e_cmd += post_flags
                 return True, "OK", {"step_key": "export", "job_name": "Xuất Lồng Tiếng MP4", "cmd": e_cmd, "output_path": f"{proj_dir.name}/dubbed.mp4"}
 
             if parsed.path == "/api/cleanup":

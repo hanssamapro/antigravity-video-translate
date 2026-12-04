@@ -3,6 +3,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.mp4
+!assets/*.mp4
 *.mkv
 *.webm
 *.wav

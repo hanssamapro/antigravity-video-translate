@@ -15,13 +15,18 @@ from pathlib import Path
 
 from common import (
     SrtEntry,
+    append_intro_outro_filter,
     build_ass,
+    build_custom_bgm_filter,
     compute_cue_slot_ms,
     emit_progress,
     ensure_demucs_stems,
     ffmpeg_exe,
+    metadata_ffmpeg_args,
     parse_srt,
+    probe_fps,
     probe_video,
+    resolve_bumper_path,
     run_ffmpeg_with_progress,
     run_video_render_with_fallback,
 )
@@ -204,6 +209,12 @@ def main() -> None:
     ap.add_argument("--feather", type=int, default=-1, help="Blur edge feather radius in px (-1 = auto, 0 = sharp box)")
     ap.add_argument("--crf", type=int, default=20)
     ap.add_argument("--encoder", default="auto", choices=["auto", "nvenc", "libx264"], help="Video encoder when --with-sub is set")
+    ap.add_argument("--intro", default=None, help="Intro video path or 'demo'")
+    ap.add_argument("--outro", default=None, help="Outro video path or 'demo'")
+    ap.add_argument("--bgm-file", default=None, help="Replacement background music file (replaces original audio/BGM under dub voice)")
+    ap.add_argument("--clean-metadata", action="store_true", help="Strip upstream metadata tags before export")
+    ap.add_argument("--meta-title", default="", help="Optional clean metadata title")
+    ap.add_argument("--meta-author", default="", help="Optional clean metadata artist/channel")
     args = ap.parse_args()
 
     try:
@@ -234,6 +245,10 @@ def main() -> None:
         dur_s = (entries[-1].end_ms / 1000.0) + 0.5
 
     tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix or '.mp4'}")
+    intro_path = resolve_bumper_path(args.intro, "intro") if not args.audio_only else None
+    outro_path = resolve_bumper_path(args.outro, "outro") if not args.audio_only else None
+    bgm_path = Path(args.bgm_file).resolve() if (args.bgm_file and Path(args.bgm_file).is_file()) else None
+    meta_args = metadata_ffmpeg_args(args.clean_metadata, args.meta_title, args.meta_author)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -250,9 +265,9 @@ def main() -> None:
                 if ext == ".wav":
                     shutil.copy2(str(dub_wav), str(tmp_out))
                 elif ext == ".m4a":
-                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(tmp_out)], check=True)
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *meta_args, "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(tmp_out)], check=True)
                 else:
-                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_out)], check=True)
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(dub_wav), *meta_args, "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", str(tmp_out)], check=True)
                 os.replace(str(tmp_out), str(out))
                 emit_progress(100, "Xuất Audio Lồng Tiếng hoàn tất")
                 print("Rendered dubbed audio:", out, flush=True)
@@ -260,7 +275,12 @@ def main() -> None:
 
             assert video is not None
             cmd = [ff, "-y", "-loglevel", "error", "-i", str(video), "-i", str(dub_wav)]
-            if not has_audio:
+            next_idx = 2
+            if bgm_path:
+                cmd += ["-stream_loop", "-1", "-i", str(bgm_path)]
+                af = build_custom_bgm_filter(2, dur_s, args.bgm_volume, voice_pad="[1:a]", duck=True, out_pad="[aout]")
+                next_idx = 3
+            elif not has_audio:
                 af = "[1:a]pan=stereo|c0=c0|c1=c0[aout]"
             elif args.separate_vocals:
                 emit_progress(50, "Đang chuẩn bị nhạc nền (Demucs cache)...")
@@ -268,6 +288,7 @@ def main() -> None:
                 bgm = separate_bgm(video, stems_dir)
                 cmd += ["-i", str(bgm)]
                 af = f"[2:a]volume={args.bgm_volume}[bgm];[1:a]pan=stereo|c0=c0|c1=c0[vox];[bgm][vox]amix=inputs=2:duration=first:normalize=0[aout]"
+                next_idx = 3
             else:
                 af = (
                     "[1:a]pan=stereo|c0=c0|c1=c0,asplit=2[sc][vox];"
@@ -276,6 +297,7 @@ def main() -> None:
                 )
 
             emit_progress(52, "Đang render video & trộn âm thanh...")
+            vf = ""
             if args.with_sub:
                 (tmp_dir / "sub.ass").write_text(build_ass(entries, width, height), encoding="utf-8")
                 vf = build_video_filter(
@@ -291,8 +313,31 @@ def main() -> None:
                 )
                 if "[v]" not in vf:
                     vf = f"[0:v]{vf}[v]"
+
+            if intro_path or outro_path:
+                main_v_pad = "[v]" if args.with_sub else "[0:v]"
+                extra_in, concat_fc, out_v, out_a, total_dur_s = append_intro_outro_filter(
+                    main_v_pad, "[aout]", width, height, probe_fps(video), dur_s, intro_path, outro_path, next_idx
+                )
+                cmd += extra_in
+                fc = ";".join(part for part in (vf, af, concat_fc) if part)
+                cmd_prefix = [*cmd, "-filter_complex", fc, "-map", out_v, "-map", out_a]
+                run_video_render_with_fallback(
+                    cmd_prefix,
+                    tmp_out,
+                    total_dur_s,
+                    cwd=tmp_dir,
+                    pct_start=52,
+                    pct_end=99,
+                    label="Render Lồng Tiếng",
+                    crf=args.crf,
+                    encoder=args.encoder,
+                    tail_args=[*meta_args, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+                )
+            elif args.with_sub:
                 fc = f"{vf};{af}"
                 cmd_prefix = [*cmd, "-filter_complex", fc, "-map", "[v]", "-map", "[aout]"]
+                tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", *([] if bgm_path else ["-shortest"]), "-movflags", "+faststart"]
                 run_video_render_with_fallback(
                     cmd_prefix,
                     tmp_out,
@@ -303,10 +348,11 @@ def main() -> None:
                     label="Render Lồng Tiếng",
                     crf=args.crf,
                     encoder=args.encoder,
-                    tail_args=["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"],
+                    tail_args=tail,
                 )
             else:
-                cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(tmp_out)]
+                tail = [*meta_args, "-c:a", "aac", "-b:a", "192k", *([] if bgm_path else ["-shortest"]), "-movflags", "+faststart", str(tmp_out)]
+                cmd += ["-filter_complex", af, "-map", "0:v", "-map", "[aout]", "-c:v", "copy", *tail]
                 run_ffmpeg_with_progress(cmd, dur_s, cwd=tmp_dir, pct_start=52, pct_end=99, label="Render Lồng Tiếng")
             os.replace(str(tmp_out), str(out))
     finally:
